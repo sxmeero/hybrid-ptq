@@ -2,6 +2,16 @@
 
 All notable changes to `hybrid-ptq` are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.2] - 2027-01-01
+
+### Fixed & Hardened
+- **Opt-in `trust_remote_code` (`eval_suite.py`, `export_stock.py`, `qwen4_reference.py`):** Defaulted `trust_remote_code=False` everywhere and exposed `--trust-remote-code` on `export`, `eval`, and `qwen4_reference`, raising an actionable `ValueError` when custom tokenizer code requires auditing and opt-in.
+- **FP32 recurrent-state guard precision (`fp32_state.py`):** Threaded `in_state` through `inspect_recurrent_dtypes()` and `cast_recurrent_to_fp32()` so list/tuple tensors are only touched when reached via a state key/attribute; added `require_nonempty=True` to `assert_recurrent_fp32()`; allowed private `_recurrent_state`/`_ssm_state`/`_conv_state` attributes; inspected `conv_state` and `ssm_state` in `inspect_exllamav3_cache()`; matched GDN/Mamba module/class names in `patch_hf_gdn_fp32()`.
+- **NaN-proof invariants & prior validation (`vram_compiler.py`, `convert_exl3.py`, `qwen4_pipeline.py`, `adapters/`):** Added `math.isfinite()` checks across all numeric floors and budgets, added strict `validate_prior()` on `load_prior()` and `compile_allocation()`, defaulted `allow_geometry_fallback=False` in `vram_compiler.main()`, rejected empty/wrong-architecture configs in `geometry_shapes()`, and fixed cubic $O(L \cdot G^3)$ MoE frontier blowup via sub-bucketing and compact backpointers.
+- **Stock export, atomic I/O, and temp isolation (`export_stock.py`, `atomic_io.py`, `calibrate.py`, `qwen4_pipeline.py`, `qwen4_onq.py`):** Hardened `fold_suh()` against rank/shape mismatch and FP16 overflow, preserved safetensors `__metadata__` in `export_patched_model()`, enforced `out_dir` outside `src_dir`, expanded `DTYPE_BYTES` with unknown-dtype rejection and sidecar param accounting, isolated temp subdirs in `StreamingHessianLoader` and `convert_qwen4`, saved/restored global grad and `EXL3_NGRAM_STREAM` state, and added crash-safe atomic writes for JSON/prior/checkpoint artifacts.
+- **Accept gate & trainer hardening (`accept_gate.py`, `onq_trainer.py`, `qwen4_onq.py`, `qwen4_targets.py`, `eval_suite.py`, `kld_utils.py`, `cli.py`):** Hardened `strict_gate()` against non-finite/negative metrics and empty domains, restored `orig_params` on failed fallback, set `gate_min_rel_drop: 0.005` in both family priors, made `--rollout-targets` optional in `onq_trainer.py`, added zero-token/non-finite guards across KL/PPL/KLD/parity paths, validated `safetensors.index.json` shard paths against path traversal, and deferred `torch`/`safetensors` imports so every `hybrid-ptq <cmd> --help` runs cleanly on CPU-only installs without `torch`.
+- **Packaging & CI (`pyproject.toml`, `.github/workflows/ci.yml`):** Excluded `hybrid_ptq.tests*` from built wheels, added a `windows-latest` CI leg, verified all `hybrid-ptq <cmd> --help` subcommands in a clean base wheel install without `torch`, and synced version metadata (`1.0.2`) across `pyproject.toml`, `hybrid_ptq/__init__.py`, `CITATION.cff`, and `README.md`.
+
 ## [1.0.1] - 2027-01-01
 
 ### Fixed & Hardened

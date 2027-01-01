@@ -24,7 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 
-import torch
+from .atomic_io import atomic_write_text
 
 REPO_ID = "StillDeadcode/qwen3.8-27b-quant-challenge"
 PREFIX = "hessians/calib"
@@ -58,6 +58,7 @@ def set_deterministic(
 ) -> dict:
     """Pin seeds and deterministic flags; returns the recorded lock config."""
     import numpy as np
+    import torch
 
     random.seed(int(seed))
     np.random.seed(int(seed))
@@ -86,10 +87,10 @@ def set_deterministic(
 
 
 def verify_teacher_parity(
-    teacher_idx: torch.Tensor,
-    teacher_logp: torch.Tensor,
-    ref_idx: torch.Tensor,
-    ref_logp: torch.Tensor,
+    teacher_idx,
+    teacher_logp,
+    ref_idx,
+    ref_logp,
     top1_min: float = 0.95,
     logp_mae_max: float = 0.015,
     context: str = "",
@@ -138,8 +139,10 @@ def hessian_filename(linear_key: str) -> tuple[object, str]:
     raise KeyError(f"no challenge Hessian mapping for linear key {linear_key!r} (suffix {suffix})")
 
 
-def unpack_hessian_upper(t: torch.Tensor) -> torch.Tensor:
+def unpack_hessian_upper(t):
     """Reconstruct full symmetric FP32 Hessian from the challenge packed upper triangle."""
+    import torch
+
     t = t.flatten().float()
     numel = int(t.numel())
     k = int((8 * numel + 1) ** 0.5 - 1) // 2
@@ -162,13 +165,23 @@ class StreamingHessianLoader:
     def __init__(self, repo_id: str = REPO_ID, prefix: str = PREFIX, tmp_dir: str | None = None):
         self.repo_id = repo_id
         self.prefix = prefix
-        self.tmp_dir = tmp_dir or os.path.join(tempfile.gettempdir(), "hess_stream")
+        base_dir = os.path.abspath(
+            os.path.expanduser(tmp_dir or os.path.join(tempfile.gettempdir(), "hess_stream"))
+        )
+        os.makedirs(base_dir, exist_ok=True)
+        self._owned_tmp_dir = tempfile.mkdtemp(prefix="hybrid_ptq_hess_", dir=base_dir)
+        self.tmp_dir = self._owned_tmp_dir
         self.current_layer = object()
-        self.cache: dict[str, tuple[torch.Tensor, int, set[str]]] = {}
+        self.cache: dict[str, tuple[object, int, set[str]]] = {}
         self.n_files = 0
         self.bytes_downloaded = 0
         self.peak_cache_files = 0
         self.peak_cache_bytes = 0
+
+    def close(self) -> None:
+        self.cache.clear()
+        if self._owned_tmp_dir and os.path.isdir(self._owned_tmp_dir):
+            shutil.rmtree(self._owned_tmp_dir, ignore_errors=True)
 
     def clear_layer(self) -> None:
         self.cache.clear()
@@ -176,9 +189,9 @@ class StreamingHessianLoader:
         self._purge_stale()
 
     def _purge_stale(self) -> None:
-        if not self.tmp_dir or not os.path.isdir(self.tmp_dir):
+        if not self._owned_tmp_dir or not os.path.isdir(self._owned_tmp_dir):
             return
-        hess_root = os.path.join(self.tmp_dir, "hessians")
+        hess_root = os.path.join(self._owned_tmp_dir, "hessians")
         if os.path.isdir(hess_root):
             for root, _dirs, files in os.walk(hess_root):
                 for fn in files:
@@ -187,7 +200,7 @@ class StreamingHessianLoader:
                             os.remove(os.path.join(root, fn))
                         except OSError:
                             pass
-        cache_root = os.path.join(self.tmp_dir, ".cache")
+        cache_root = os.path.join(self._owned_tmp_dir, ".cache")
         if os.path.isdir(cache_root):
             shutil.rmtree(cache_root, ignore_errors=True)
 
@@ -198,7 +211,7 @@ class StreamingHessianLoader:
             repo_id=self.repo_id,
             repo_type="dataset",
             filename=f"{self.prefix}/{filename}",
-            local_dir=self.tmp_dir,
+            local_dir=self._owned_tmp_dir,
         )
 
     def load(self, linear_key: str):
@@ -337,6 +350,7 @@ def run_role_swap_probe(args) -> dict:
     32-doc probe batch, restore the original inner, and record the KLD delta.  Role weights and
     depth slopes are fitted against measured proxy errors (if provided) or the prior base table.
     """
+    import torch
     from exllamav3 import Config
 
     from ..adapters import get_adapter, load_prior
@@ -373,6 +387,8 @@ def run_role_swap_probe(args) -> dict:
     )
     lm_head = kld_utils.find_lm_head(model)
 
+    probe_debug_dir = tempfile.mkdtemp(prefix="hybrid_ptq_probe_")
+
     def quant_args_fn(linear, K):
         # Minimal quant_args matching exllamav3 v1.7.6 make_quant_args for uncalibrated RTN:
         # apply_out_scales=None (auto), mul1 codebook, meta placeholder Hessian.
@@ -384,7 +400,7 @@ def run_role_swap_probe(args) -> dict:
             "devices": [0],
             "device_ratios": None,
             "apply_out_scales": None,
-            "debug_dir": os.path.join(tempfile.gettempdir(), "probe_debug"),
+            "debug_dir": probe_debug_dir,
             "key": linear.key,
             "mul1": True,
             "scaled_hessian": False,
@@ -531,6 +547,7 @@ def run_role_swap_probe(args) -> dict:
                 f"({100 * delta / max(base['mean'], 1e-12):+.2f}%) {rec['sec']}s"
             )
     finally:
+        shutil.rmtree(probe_debug_dir, ignore_errors=True)
         del lm_head, model, cache, config, exl3_cfg
         gc.collect()
         torch.cuda.empty_cache()
@@ -539,12 +556,11 @@ def run_role_swap_probe(args) -> dict:
     fit = fit_prior_from_probe(results, prior, n_layers=n_layers)
     results["fit"] = fit
     out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(results, indent=1), encoding="utf-8")
+    atomic_write_text(out_path, json.dumps(results, indent=1))
     log(f"wrote probe results {out_path}")
     if args.update_prior:
         new_prior = apply_fit_to_prior(prior, fit, results)
-        prior_path.write_text(json.dumps(new_prior, indent=2), encoding="utf-8")
+        atomic_write_text(prior_path, json.dumps(new_prior, indent=2) + "\n")
         log(
             f"updated prior {prior_path}: roles={new_prior['role_weights']} "
             f"depth={new_prior['depth_curve']}"

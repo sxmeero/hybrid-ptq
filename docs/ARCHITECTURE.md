@@ -6,7 +6,7 @@
 
 1. **Stock ExLlamaV3 Invariant:** Every converted or recovered checkpoint must load in unmodified upstream ExLlamaV3 (`v1.7.6+`, `mul1` codebook, `custom_keys=[]`).
 2. **Hardware-First Budget Enforcement:** The global dynamic programming solver (`core/vram_compiler.py`) accounts for quantized trunk bytes, `lm_head` (`>= 6-bit` floor), stored FP16 `.suh`/`.svh` per-channel scale-vector overhead, non-quantized FP16/FP32 guard tensors, and excluded host-RAM/sidecar components (`embed_tokens`, Qwen4 Layer-2 PLE n-gram sidecar).
-3. **Preserving FP32 GDN Recurrent State Semantics:** Hybrid GDN/Mamba recurrent states are preserved in FP32 (`mamba_ssm_dtype = "float32"`) and budgeted explicitly; attention KV cache is quantized separately (`KV8` / `KV4`).
+3. **Preserving FP32 GDN Recurrent State Semantics:** Hybrid GDN/Mamba recurrent states are preserved in FP32 (`mamba_ssm_dtype = "float32"`); the VRAM compiler budgets static resident weight bytes to leave headroom for dynamic FP32 GDN recurrent state, while attention KV cache is quantized separately (`KV8` / `KV4`).
 4. **Single-24 GB GPU Floor:** Conversion streams Hessians through a 1-file FIFO cache (`~1.86 GB` host RSS on 27B), and `OnQ-Scale` recovery freezes all discrete EXL3 trellis codes so Adam state stays ~62 MB (27B) and peak VRAM stays ~18–19 GB.
 
 ## Module Layout

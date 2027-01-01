@@ -57,12 +57,20 @@ jobs:
           PY
 
   unit-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.11"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -137,18 +145,42 @@ jobs:
         run: |
           python -m venv /tmp/wheel-check-venv
           /tmp/wheel-check-venv/bin/pip install --upgrade pip
-          /tmp/wheel-check-venv/bin/pip install .
+          /tmp/wheel-check-venv/bin/pip wheel --no-deps --wheel-dir /tmp/wheel-dist .
+          /tmp/wheel-check-venv/bin/python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = list(Path("/tmp/wheel-dist").glob("hybrid_ptq-*.whl"))
+          assert len(wheels) == 1, f"expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          test_entries = [n for n in names if "hybrid_ptq/tests" in n]
+          assert not test_entries, f"tests leaked into wheel: {test_entries[:5]}"
+          prior_entries = [n for n in names if n.startswith("hybrid_ptq/priors/") and n.endswith(".json")]
+          assert len(prior_entries) >= 2, f"priors missing from wheel: {prior_entries}"
+          print("Wheel contents verified:", wheels[0].name, "priors:", prior_entries)
+          PY
+          /tmp/wheel-check-venv/bin/pip install /tmp/wheel-dist/hybrid_ptq-*.whl
+          REPO_ROOT="$PWD"
           cd /tmp
+          /tmp/wheel-check-venv/bin/hybrid-ptq --help
+          for cmd in compile calibrate convert recover export eval; do
+            /tmp/wheel-check-venv/bin/hybrid-ptq "$cmd" --help
+          done
           /tmp/wheel-check-venv/bin/hybrid-ptq compile --geometry-27b --resident-budget-gb 8.44 \
             --out-recipe /tmp/wheel_recipe.yaml --out-json /tmp/wheel_alloc.json
-          /tmp/wheel-check-venv/bin/python - <<'PY'
+          REPO_ROOT="$REPO_ROOT" /tmp/wheel-check-venv/bin/python - <<'PY'
           import json
+          import os
+          import tomllib
           from pathlib import Path
 
           import hybrid_ptq
 
-          assert hybrid_ptq.__version__ == "1.0.1", hybrid_ptq.__version__
+          pyproject = tomllib.loads((Path(os.environ["REPO_ROOT"]) / "pyproject.toml").read_text(encoding="utf-8"))
+          expected_ver = pyproject["project"]["version"]
+          assert hybrid_ptq.__version__ == expected_ver, f"{hybrid_ptq.__version__} != {expected_ver}"
           alloc = json.loads(Path("/tmp/wheel_alloc.json").read_text(encoding="utf-8"))
           assert alloc["predicted_resident_gb"] <= 8.44 + 1e-4, alloc["predicted_resident_gb"]
-          print("Non-editable wheel install verified:", hybrid_ptq.__file__, alloc["predicted_resident_gb"])
+          print("Non-editable wheel install verified:", hybrid_ptq.__file__, expected_ver, alloc["predicted_resident_gb"])
           PY

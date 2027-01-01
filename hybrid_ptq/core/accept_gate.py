@@ -28,28 +28,52 @@ def strict_gate(
     a_p999 = float(after["pooled"]["p99_9"])
     b_max = float(before["pooled"].get("max", 0.0))
     a_max = float(after["pooled"].get("max", 0.0))
-    mean_rel_drop = (b_mean - a_mean) / max(b_mean, 1e-12)
     min_rel_drop_f = float(min_rel_drop)
+    if not math.isfinite(min_rel_drop_f) or min_rel_drop_f < 0.0:
+        raise ValueError(f"min_rel_drop must be finite and >= 0, got {min_rel_drop!r}")
+
+    def _valid_nonneg(x: float) -> bool:
+        return math.isfinite(x) and x >= 0.0
+
+    mean_rel_drop = (
+        (b_mean - a_mean) / max(b_mean, 1e-12) if _valid_nonneg(b_mean) else float("nan")
+    )
     mean_ok = bool(
-        math.isfinite(a_mean)
+        _valid_nonneg(b_mean)
+        and _valid_nonneg(a_mean)
         and a_mean < b_mean
         and (min_rel_drop_f <= 0.0 or mean_rel_drop >= min_rel_drop_f)
     )
-    p999_ok = bool(math.isfinite(a_p999) and a_p999 <= b_p999 * (1.0 + p99_9_tol) + 1e-12)
-    max_ok = bool(math.isfinite(a_max) and a_max <= max(b_max * 1.5, b_max + 1.0))
+    p999_ok = bool(
+        _valid_nonneg(b_p999)
+        and _valid_nonneg(a_p999)
+        and a_p999 <= b_p999 * (1.0 + p99_9_tol) + 1e-12
+    )
+    max_ok = bool(
+        _valid_nonneg(b_max) and _valid_nonneg(a_max) and a_max <= max(b_max * 1.5, b_max + 1.0)
+    )
 
     tb = before["pooled"].get("top1")
     ta = after["pooled"].get("top1")
-    top1_delta = (float(ta) - float(tb)) if (tb is not None and ta is not None) else None
-    if require_top1_nonregress and top1_delta is not None:
-        top1_ok = bool(top1_delta >= -1e-9)
+    if tb is not None and ta is not None:
+        tb_f, ta_f = float(tb), float(ta)
+        top1_delta = (ta_f - tb_f) if (math.isfinite(tb_f) and math.isfinite(ta_f)) else None
+    else:
+        top1_delta = None
+    if require_top1_nonregress and tb is not None:
+        top1_ok = bool(top1_delta is not None and top1_delta >= -1e-9)
     else:
         top1_ok = True
 
     domain_detail = {}
-    domain_ok = True
-    all_dropped = True
-    for d, st in before.get("domains", {}).items():
+    before_domains = before.get("domains") or {}
+    if not before_domains:
+        domain_ok = False
+        all_dropped = False
+    else:
+        domain_ok = True
+        all_dropped = True
+    for d, st in before_domains.items():
         if d not in after.get("domains", {}):
             domain_detail[d] = {"before": st.get("mean"), "after": None, "ok": False}
             domain_ok = False
@@ -57,11 +81,12 @@ def strict_gate(
             continue
         bm = float(st["mean"])
         am = float(after["domains"][d]["mean"])
+        both_ok = _valid_nonneg(bm) and _valid_nonneg(am)
         if require_all_domains_drop:
-            ok = bool(math.isfinite(am) and am < bm)
+            ok = bool(both_ok and am < bm)
         else:
-            ok = bool(math.isfinite(am) and am <= bm * (1.0 + domain_regression_tol) + 1e-12)
-        dropped = bool(math.isfinite(am) and am < bm)
+            ok = bool(both_ok and am <= bm * (1.0 + domain_regression_tol) + 1e-12)
+        dropped = bool(both_ok and am < bm)
         all_dropped = all_dropped and dropped
         domain_detail[d] = {"before": bm, "after": am, "ok": ok, "dropped": dropped}
         domain_ok = domain_ok and ok
@@ -125,8 +150,11 @@ def select_alpha_with_fallback(
     """Evaluate trained params at each alpha (full step first, then blends); accept first passing.
 
     Returns {selected_alpha, selected_params, evaluations: [...], gate, passed}.  Leaves the
-    selected params applied via apply_fn.  If none pass, leaves alpha=1.0 applied and passed=False.
+    selected params applied via apply_fn.  If none pass, restores ``orig_params`` via ``apply_fn``
+    and returns passed=False.
     """
+    if not alphas:
+        raise ValueError("select_alpha_with_fallback requires non-empty alphas")
     gate_kwargs = gate_kwargs or {}
     evaluations = []
     selected = None
@@ -152,7 +180,7 @@ def select_alpha_with_fallback(
     if selected is None:
         alpha = float(alphas[0])
         params = blend_params(orig_params, trained_params, alpha)
-        apply_fn(params)
+        apply_fn(orig_params)
         return {
             "passed": False,
             "selected_alpha": alpha,

@@ -224,7 +224,7 @@ def get_adapter(model_dir: str | Path | None = None, name: str | None = None) ->
     if name:
         if name not in _ADAPTERS:
             raise KeyError(f"unknown adapter {name!r}; registered: {sorted(_ADAPTERS)}")
-        return _ADAPTERS[name]
+        return type(_ADAPTERS[name])()
     if model_dir is None:
         raise ValueError("get_adapter requires model_dir or name")
     p = Path(model_dir)
@@ -234,7 +234,7 @@ def get_adapter(model_dir: str | Path | None = None, name: str | None = None) ->
         config = json.loads(cfg_path.read_text(encoding="utf-8"))
     for a in _ADAPTERS.values():
         if a.detect(p, config):
-            return a
+            return type(a)()
     raise KeyError(f"no adapter detected for {model_dir}")
 
 

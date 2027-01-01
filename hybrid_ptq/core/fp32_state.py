@@ -7,8 +7,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import torch
-
 _STATE_EXACT = {
     "recurrent_state",
     "recurrent_states",
@@ -19,82 +17,106 @@ _STATE_EXACT = {
     "recurrent_state_cls",
 }
 
+_GDN_MODULE_HINTS = ("linear_attn", "mamba", "gdn", "deltanet")
+
 
 def is_state_name(name: str) -> bool:
     n = name.lower()
-    if n.startswith("_"):
+    if n.startswith("__"):
         return False
-    if n in _STATE_EXACT:
+    stripped = n.lstrip("_")
+    if not stripped:
+        return False
+    if stripped in _STATE_EXACT:
         return True
-    return n.endswith("_state") or n.endswith("_states")
+    return stripped.endswith("_state") or stripped.endswith("_states")
 
 
-def cast_recurrent_to_fp32(obj: Any) -> int:
+def cast_recurrent_to_fp32(obj: Any, in_state: bool = False) -> int:
     """Recursively cast floating recurrent-state tensors to float32. Returns tensors cast."""
+    import torch
+
     n = 0
     if isinstance(obj, torch.Tensor):
         return 0
     if isinstance(obj, dict):
         for k, v in list(obj.items()):
+            child_state = in_state or is_state_name(str(k))
             if isinstance(v, torch.Tensor):
-                if v.is_floating_point() and v.dtype != torch.float32 and is_state_name(str(k)):
+                if v.is_floating_point() and v.dtype != torch.float32 and child_state:
                     obj[k] = v.float()
                     n += 1
             else:
-                n += cast_recurrent_to_fp32(v)
+                n += cast_recurrent_to_fp32(v, in_state=child_state)
         return n
     if isinstance(obj, list):
         for i, v in enumerate(obj):
             if isinstance(v, torch.Tensor):
-                if v.is_floating_point() and v.dtype != torch.float32:
+                if in_state and v.is_floating_point() and v.dtype != torch.float32:
                     obj[i] = v.float()
                     n += 1
             else:
-                n += cast_recurrent_to_fp32(v)
+                n += cast_recurrent_to_fp32(v, in_state=in_state)
         return n
     if isinstance(obj, tuple):
-        return sum(cast_recurrent_to_fp32(v) for v in obj)
+        return sum(cast_recurrent_to_fp32(v, in_state=in_state) for v in obj)
     if hasattr(obj, "__dict__"):
         for k, v in list(vars(obj).items()):
+            child_state = in_state or is_state_name(k)
             if isinstance(v, torch.Tensor):
-                if v.is_floating_point() and v.dtype != torch.float32 and is_state_name(k):
+                if v.is_floating_point() and v.dtype != torch.float32 and child_state:
                     setattr(obj, k, v.float())
                     n += 1
             elif isinstance(v, (dict, list, tuple)) or hasattr(v, "__dict__"):
-                if is_state_name(k):
-                    n += cast_recurrent_to_fp32(v)
+                if child_state:
+                    n += cast_recurrent_to_fp32(v, in_state=True)
         return n
     return n
 
 
-def inspect_recurrent_dtypes(obj: Any, prefix: str = "") -> dict[str, str]:
+def inspect_recurrent_dtypes(obj: Any, prefix: str = "", in_state: bool = False) -> dict[str, str]:
+    import torch
+
     out: dict[str, str] = {}
     if isinstance(obj, torch.Tensor):
         return out
     if isinstance(obj, dict):
         for k, v in obj.items():
             name = f"{prefix}.{k}" if prefix else str(k)
+            child_state = in_state or is_state_name(str(k))
             if isinstance(v, torch.Tensor):
-                if v.is_floating_point() and is_state_name(str(k)):
+                if v.is_floating_point() and child_state:
                     out[name] = str(v.dtype)
             else:
-                out.update(inspect_recurrent_dtypes(v, name))
+                out.update(inspect_recurrent_dtypes(v, name, in_state=child_state))
     elif isinstance(obj, (list, tuple)):
         for i, v in enumerate(obj):
-            out.update(inspect_recurrent_dtypes(v, f"{prefix}[{i}]"))
+            item_name = f"{prefix}[{i}]"
+            if isinstance(v, torch.Tensor):
+                if in_state and v.is_floating_point():
+                    out[item_name] = str(v.dtype)
+            else:
+                out.update(inspect_recurrent_dtypes(v, item_name, in_state=in_state))
     elif hasattr(obj, "__dict__"):
         for k, v in vars(obj).items():
             name = f"{prefix}.{k}" if prefix else k
+            child_state = in_state or is_state_name(k)
             if isinstance(v, torch.Tensor):
-                if v.is_floating_point() and is_state_name(k):
+                if v.is_floating_point() and child_state:
                     out[name] = str(v.dtype)
-            elif is_state_name(k) and isinstance(v, (dict, list, tuple)):
-                out.update(inspect_recurrent_dtypes(v, name))
+            elif child_state and (isinstance(v, (dict, list, tuple)) or hasattr(v, "__dict__")):
+                out.update(inspect_recurrent_dtypes(v, name, in_state=True))
     return out
 
 
-def assert_recurrent_fp32(obj: Any, context: str = "") -> dict[str, str]:
+def assert_recurrent_fp32(
+    obj: Any, context: str = "", require_nonempty: bool = True
+) -> dict[str, str]:
     dtypes = inspect_recurrent_dtypes(obj)
+    if require_nonempty and not dtypes:
+        raise AssertionError(
+            f"no recurrent state tensors found {context}; expected FP32 recurrent state."
+        )
     bad = {k: v for k, v in dtypes.items() if v != "torch.float32"}
     if bad:
         raise AssertionError(
@@ -103,7 +125,7 @@ def assert_recurrent_fp32(obj: Any, context: str = "") -> dict[str, str]:
     return dtypes
 
 
-def patch_hf_gdn_fp32(model: torch.nn.Module) -> dict:
+def patch_hf_gdn_fp32(model: Any) -> dict:
     """Enforce FP32 recurrent state on a HF model/cache."""
     info = {"config_patched": False, "tensors_cast": 0, "hooked": 0}
     cfg = getattr(model, "config", None)
@@ -117,8 +139,13 @@ def patch_hf_gdn_fp32(model: torch.nn.Module) -> dict:
         if isinstance(out, (tuple, list, dict)):
             cast_recurrent_to_fp32(out)
 
-    for _name, mod in model.named_modules():
-        if any(is_state_name(a) for a in vars(mod).keys()):
+    for mod_name, mod in model.named_modules():
+        info["tensors_cast"] += cast_recurrent_to_fp32(mod)
+        has_state_attr = any(is_state_name(a) for a in vars(mod).keys())
+        cls_name = type(mod).__name__.lower()
+        name_l = str(mod_name).lower()
+        name_match = any(h in cls_name or h in name_l for h in _GDN_MODULE_HINTS)
+        if has_state_attr or name_match:
             mod.register_forward_hook(hook)
             info["hooked"] += 1
     return info
@@ -126,6 +153,8 @@ def patch_hf_gdn_fp32(model: torch.nn.Module) -> dict:
 
 def exllamav3_cache_kwargs(kv_bits: int | None = None) -> dict:
     """ExLlamaV3 Cache kwargs with FP32 recurrent state and optional attention KV quant."""
+    import torch
+
     kwargs: dict = {"recurrent_dtype": torch.float}
     if kv_bits is not None:
         if int(kv_bits) not in (4, 8):
@@ -139,19 +168,23 @@ def exllamav3_cache_kwargs(kv_bits: int | None = None) -> dict:
 
 
 def inspect_exllamav3_cache(cache: Any) -> dict[str, str]:
-    """Collect stored GDN/Mamba recurrent_state dtypes from an ExLlamaV3 Cache."""
+    """Collect stored GDN/Mamba recurrent/conv/ssm state dtypes from an ExLlamaV3 Cache."""
+    import torch
+
     out: dict[str, str] = {}
     layers = getattr(cache, "recurrent_layers", None)
     if not isinstance(layers, dict):
         return out
     for n, (inst, ls) in enumerate(layers.items()):
-        rs = getattr(ls, "recurrent_state", None)
-        if isinstance(rs, torch.Tensor):
-            mod = getattr(inst, "module", inst)
-            name = type(inst).__name__
-            idx = getattr(inst, "layer_idx", getattr(mod, "layer_idx", None))
-            key = f"{name}[{idx}]" if idx is not None else f"{name}#{n}"
-            out[key] = str(rs.dtype)
+        mod = getattr(inst, "module", inst)
+        name = type(inst).__name__
+        idx = getattr(inst, "layer_idx", getattr(mod, "layer_idx", None))
+        base_key = f"{name}[{idx}]" if idx is not None else f"{name}#{n}"
+        for attr in ("recurrent_state", "conv_state", "ssm_state"):
+            st = getattr(ls, attr, None)
+            if isinstance(st, torch.Tensor):
+                key = base_key if attr == "recurrent_state" else f"{base_key}.{attr}"
+                out[key] = str(st.dtype)
     return out
 
 

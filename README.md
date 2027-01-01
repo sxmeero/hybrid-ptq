@@ -34,7 +34,7 @@ Existing low-bit workflows typically trade off one of three constraints: requiri
 - **100% stock ExLlamaV3 `v1.7.6` (`mul1`):** Zero custom CUDA kernels, zero engine forks, zero non-standard containers—runs out of the box in ExLlamaV3, TabbyAPI, `trellis-serve`, and vLLM XPU.
 - **Hardware-first global VRAM DP compiler:** Places `lm_head` (`>= 6-bit` floor) and all trunk tensors inside a single exact resident byte budget (`--resident-budget-gb`), with analytic stored FP16 `.suh`/`.svh` per-channel scale-vector overhead, non-quantized FP16/FP32 guard accounting, and declarative per-family JSON priors (`hybrid_ptq/priors/`).
 - **Frozen-trellis `OnQ-Scale` recovery with strict multi-domain gating:** Keeps discrete EXL3 trellis codes frozen and tunes only stored FP16 `.suh`/`.svh` per-channel scale vectors and RMSNorm/GatedRMSNorm weights in ~18–19 GB VRAM (`+0 B` checkpoint overhead), protected by a mandatory stock-EXL3 forward parity check and multi-domain / `p99.9` tail-KLD accept gate with `{1.0, 0.75, 0.5}` alpha-blend fallback.
-- **FP32 GDN recurrent state preserved by default:** Preserves upstream FP32 GDN recurrent state semantics (`mamba_ssm_dtype = "float32"`) and budgets its memory in the VRAM allocator (~151 MB on 27B; 30 layers on Qwen4), quantizing only the attention KV cache (`KV8` / `KV4`).
+- **FP32 GDN recurrent state preserved by default:** Preserves upstream FP32 GDN recurrent state semantics (`mamba_ssm_dtype = "float32"`), while the VRAM compiler budgets static resident weight bytes to leave headroom for dynamic FP32 GDN recurrent state (~151 MB on 27B; 30 layers on Qwen4) and quantizes only the attention KV cache (`KV8` / `KV4`).
 
 ### Terminology & Prior Art (`OnQ-Scale`)
 
@@ -214,7 +214,7 @@ All code, scripts, and documentation in this repository were written by AI—pri
 @software{hybrid_ptq_2027,
   author  = {sxmeero},
   title   = {hybrid-ptq: Single-24 GB-GPU Stock ExLlamaV3 Quantization and Frozen-Trellis OnQ-Scale Recovery},
-  version = {1.0.0},
+  version = {1.0.2},
   year    = {2027},
   license = {MIT},
   url     = {https://github.com/sxmeero/hybrid-ptq}

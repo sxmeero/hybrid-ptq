@@ -15,11 +15,11 @@ import gc
 import json
 import time
 from collections import defaultdict
-from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
+from .atomic_io import atomic_torch_save
 from .qwen4_reference import build_lm_head, log, score_hidden_to_logits, stream_final_hidden
 
 
@@ -27,6 +27,10 @@ def select_segments(
     payload: dict, max_tokens: int | None = None, max_segments: int | None = None, seed: int = 1234
 ) -> list[int]:
     """Deterministic balanced subset across domains, preserving original segment order."""
+    if max_tokens is not None and int(max_tokens) <= 0:
+        raise ValueError(f"max_tokens must be > 0, got {max_tokens}")
+    if max_segments is not None and int(max_segments) <= 0:
+        raise ValueError(f"max_segments must be > 0, got {max_segments}")
     lens = payload["seg_lens"]
     domains = payload["seg_domains"]
     by_dom = defaultdict(list)
@@ -43,7 +47,8 @@ def select_segments(
                 continue
             idx = by_dom[d][pos[d]]
             L = int(lens[idx])
-            if max_tokens is not None and selected and used + L > int(max_tokens):
+            if max_tokens is not None and used + L > int(max_tokens):
+                pos[d] += 1
                 continue
             if max_segments is not None and len(selected) >= int(max_segments):
                 break
@@ -143,8 +148,7 @@ def build_targets(
         "source_payload": str(in_pt),
         "selected_segments": [int(i) for i in sel],
     }
-    Path(out_pt).parent.mkdir(parents=True, exist_ok=True)
-    torch.save(out, out_pt)
+    atomic_torch_save(out, out_pt)
     info = {
         "in_pt": str(in_pt),
         "out_pt": str(out_pt),

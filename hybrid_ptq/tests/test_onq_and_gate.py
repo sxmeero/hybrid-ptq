@@ -465,7 +465,7 @@ class TestGateAndRecover(unittest.TestCase):
         self.assertTrue(torch.allclose(applied["svh"], torch.tensor([2.5, 3.5])))
         self.assertEqual(len(res["evaluations"]), 2)
 
-        # none pass -> passed False, alpha 1.0 params left applied
+        # none pass -> passed False, orig params restored
         for a in evals:
             evals[a] = self._eval(
                 mean=0.101,
@@ -483,7 +483,7 @@ class TestGateAndRecover(unittest.TestCase):
         )
         self.assertFalse(res2["passed"])
         self.assertAlmostEqual(res2["selected_alpha"], 1.0)
-        self.assertTrue(torch.allclose(applied["svh"], torch.tensor([3.0, 4.0])))
+        self.assertTrue(torch.allclose(applied["svh"], orig["svh"]["a"]))
 
     def test_recover_config_validation(self):
         ot.RecoverConfig(lr_svh=2.5e-4, grad_clip=0.5, seq_cap=4096).validate()
@@ -502,12 +502,30 @@ class TestGateAndRecover(unittest.TestCase):
 
 class TestCalibrateAndHessian(unittest.TestCase):
     def test_deterministic_lock(self):
-        rec = calibrate.set_deterministic(123)
-        self.assertEqual(rec["seed"], 123)
-        a = torch.randn(4)
-        calibrate.set_deterministic(123)
-        b = torch.randn(4)
-        self.assertTrue(torch.equal(a, b))
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        prev_cudnn_det = (
+            torch.backends.cudnn.deterministic if hasattr(torch.backends, "cudnn") else None
+        )
+        prev_cudnn_bench = (
+            torch.backends.cudnn.benchmark if hasattr(torch.backends, "cudnn") else None
+        )
+        try:
+            rec = calibrate.set_deterministic(123)
+            self.assertEqual(rec["seed"], 123)
+            a = torch.randn(4)
+            calibrate.set_deterministic(123)
+            b = torch.randn(4)
+            self.assertTrue(torch.equal(a, b))
+        finally:
+            try:
+                torch.use_deterministic_algorithms(prev_det)
+            except Exception:
+                pass
+            if hasattr(torch.backends, "cudnn"):
+                if prev_cudnn_det is not None:
+                    torch.backends.cudnn.deterministic = prev_cudnn_det
+                if prev_cudnn_bench is not None:
+                    torch.backends.cudnn.benchmark = prev_cudnn_bench
 
     def test_teacher_parity_lock(self):
         idx = torch.arange(8).view(4, 2)
@@ -1102,7 +1120,7 @@ class TestEvalCap50(unittest.TestCase):
                     json.dumps(
                         {
                             "items": [
-                                {"id": "gsm8k_00", "kind": "gsm8k", "prompt": "q", "answer": "42"}
+                                {"id": "gsm8k_00", "kind": "gsm8k", "prompt": "q", "expected": "42"}
                             ]
                         }
                     )
@@ -1116,6 +1134,7 @@ class TestEvalCap50(unittest.TestCase):
                 else:
                     sys.modules[k] = v
         d = res["cap50_details"][0]
+        self.assertTrue(d["ok"])
         self.assertEqual(d["out_chars"], len(answer))
         self.assertEqual(d["out_tokens"], 321)
         self.assertGreater(d["out_chars"], 200)

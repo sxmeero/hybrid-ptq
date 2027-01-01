@@ -31,12 +31,27 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from safetensors.torch import load_file
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from safetensors.torch import load_file
+except ImportError:  # pragma: no cover - minimal CPU wheel install without torch
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+    load_file = None  # type: ignore[assignment]
 
 from . import accept_gate, export_stock, fp32_state
+from .atomic_io import atomic_torch_save, atomic_write_text
+
+_ModuleBase = nn.Module if nn is not None else object
+_AutogradFnBase = torch.autograd.Function if torch is not None else object
+
+
+def _no_grad(fn):
+    return torch.no_grad()(fn) if torch is not None else fn
+
 
 LOG_ZERO = -1e30
 
@@ -144,7 +159,7 @@ class EXL3UnitLayer:
         return self._reconstruct_uncached()
 
 
-class EXL3SVHFunction(torch.autograd.Function):
+class EXL3SVHFunction(_AutogradFnBase):
     @staticmethod
     def forward(ctx, x: torch.Tensor, layer, svh: torch.Tensor) -> torch.Tensor:
         y_base = layer.forward_unit(x)
@@ -334,16 +349,24 @@ def chunked_dynamic_kl_backward(
         if do_backward and chunk_sum.requires_grad:
             (chunk_sum * loss_scale).backward()
         del logits, row_loss, row_kl, masked, chunk_sum
+    if total_count == 0:
+        raise ValueError("chunked_dynamic_kl_backward scored 0 tokens (empty gen_mask or input)")
+    loss_mean = total_loss / total_count
+    kl_mean = total_kl / total_count
+    if not (math.isfinite(loss_mean) and math.isfinite(kl_mean)):
+        raise ValueError(
+            f"chunked_dynamic_kl_backward produced non-finite metrics: loss={loss_mean} kl={kl_mean}"
+        )
     return {
-        "loss_mean": total_loss / max(total_count, 1),
-        "kl_mean": total_kl / max(total_count, 1),
+        "loss_mean": loss_mean,
+        "kl_mean": kl_mean,
         "count": total_count,
         "row_kl": torch.cat(row_kls) if row_kls else torch.zeros(0),
         "loss_scale": loss_scale,
     }
 
 
-class _ChunkedLMHeadKL(torch.autograd.Function):
+class _ChunkedLMHeadKL(_AutogradFnBase):
     @staticmethod
     def forward(
         ctx,
@@ -391,7 +414,14 @@ class _ChunkedLMHeadKL(torch.autograd.Function):
                 total_kl += float((row_kl * mask.to(row_kl.dtype)).sum().double().item())
                 count += int(mask.sum().item())
                 del logits, yb
-        loss_mean = total_loss / max(count, 1)
+        if count == 0:
+            raise ValueError("_ChunkedLMHeadKL scored 0 tokens (empty gen_mask or input)")
+        loss_mean = total_loss / count
+        kl_mean = total_kl / count
+        if not (math.isfinite(loss_mean) and math.isfinite(kl_mean)):
+            raise ValueError(
+                f"_ChunkedLMHeadKL produced non-finite metrics: loss={loss_mean} kl={kl_mean}"
+            )
         ctx.save_for_backward(
             hidden,
             svh,
@@ -409,11 +439,9 @@ class _ChunkedLMHeadKL(torch.autograd.Function):
         ctx.need_suh_grad = need_suh_grad
         ctx.has_tail = teacher_tail is not None
         ctx.has_mask = gen_mask is not None
-        ctx.count = max(count, 1)
+        ctx.count = count
         if metrics is not None:
-            metrics.update(
-                {"loss_mean": loss_mean, "kl_mean": total_kl / max(count, 1), "count": count}
-            )
+            metrics.update({"loss_mean": loss_mean, "kl_mean": kl_mean, "count": count})
         return torch.tensor(loss_mean * loss_scale, dtype=torch.float32, device=hidden.device)
 
     @staticmethod
@@ -518,7 +546,9 @@ def kld_summary(kl: torch.Tensor) -> dict:
     kl = kl.float().flatten()
     n = kl.numel()
     if n == 0:
-        return {"count": 0}
+        raise ValueError("kld_summary received 0 KL values")
+    if not torch.isfinite(kl).all().item():
+        raise ValueError("kld_summary received non-finite KL values")
     s = torch.sort(kl).values
 
     def q(p):
@@ -568,8 +598,10 @@ def chunked_kld_eval(
         top1_ok += float(agree.sum().item())
         top1_n += int(mask.sum().item())
         kls.append(row_kl[mask].cpu())
+    if top1_n == 0:
+        raise ValueError("chunked_kld_eval scored 0 tokens (empty gen_mask or input)")
     kl = torch.cat(kls) if kls else torch.zeros(0)
-    return {"kl_summary": kld_summary(kl), "top1": top1_ok / max(top1_n, 1), "count": top1_n}
+    return {"kl_summary": kld_summary(kl), "top1": top1_ok / top1_n, "count": top1_n}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -577,7 +609,7 @@ def chunked_kld_eval(
 # ---------------------------------------------------------------------------------------------
 
 
-class EXL3LinearModule(nn.Module):
+class EXL3LinearModule(_ModuleBase):
     def __init__(self, unit_layer, orig_svh: torch.Tensor, key: str):
         super().__init__()
         self.unit_layer = unit_layer
@@ -590,7 +622,7 @@ class EXL3LinearModule(nn.Module):
         return exl3_svh_linear(x, self.unit_layer, self.svh)
 
 
-class TrainableRMSNorm(nn.Module):
+class TrainableRMSNorm(_ModuleBase):
     """Qwen3_5RMSNorm: y = norm(x) * (1 + weight) with FP32 master weight."""
 
     def __init__(self, eps: float, weight: torch.Tensor):
@@ -605,7 +637,7 @@ class TrainableRMSNorm(nn.Module):
         return y.to(x.dtype)
 
 
-class TrainableRMSNormGated(nn.Module):
+class TrainableRMSNormGated(_ModuleBase):
     """Qwen3_5RMSNormGated with FP32 master weight, exact HF math."""
 
     def __init__(self, eps: float, weight: torch.Tensor):
@@ -900,7 +932,7 @@ class BalancedSampler:
         return seg
 
 
-@torch.no_grad()
+@_no_grad
 def evaluate_domains(student_hidden_fn, project_fn, eval_sets, chunk_size: int = 256) -> dict:
     per_domain = {}
     pooled = []
@@ -933,7 +965,7 @@ def evaluate_domains(student_hidden_fn, project_fn, eval_sets, chunk_size: int =
     return {"domains": per_domain, "pooled": kld_summary(pooled_kl)}
 
 
-@torch.no_grad()
+@_no_grad
 def eval_student_27b(student, exl3_modules, eval_segs, device="cuda:0", chunk_size=256):
     lm_head = exl3_modules["lm_head"]
     was_training = student.training
@@ -1161,7 +1193,9 @@ def train_student_27b(
             (step + 1) in mid_steps or (eval_fn is not None and (step + 1) in eval_steps)
         ):
             path = os.path.join(work_dir, f"trained_params_step{step + 1}.pt")
-            torch.save({**snapshot_params(exl3_modules, norm_modules), "step": step + 1}, path)
+            atomic_torch_save(
+                {**snapshot_params(exl3_modules, norm_modules), "step": step + 1}, path
+            )
             saved_mid_steps.append(int(step + 1))
             log(f"saved mid-run checkpoint step {step + 1}: {path}")
         if work_dir and eval_fn is not None and (step + 1) in eval_steps:
@@ -1229,13 +1263,15 @@ def run_recovery(args) -> dict:
     train_segs = slice_segments(train_payload)
     eval_segs = slice_segments(eval_payload)
     rollout_segs = []
-    if args.rollout_targets and os.path.exists(args.rollout_targets):
+    if args.rollout_targets:
+        if not os.path.exists(args.rollout_targets):
+            raise FileNotFoundError(f"rollout targets file not found: {args.rollout_targets}")
         rollout_segs = slice_segments(
             torch.load(args.rollout_targets, map_location="cpu", weights_only=True)
         )
         train_segs = train_segs + rollout_segs
     else:
-        log(f"warning: rollout targets missing ({args.rollout_targets}); training golden only")
+        log("rollout targets not provided; training golden only")
     log(
         f"train segs={len(train_segs)} ({sum(len(s['input_ids']) for s in train_segs)} tok, "
         f"{sum(int(s['gen_mask'].sum()) for s in train_segs)} masked), rollouts={len(rollout_segs)}, "
@@ -1284,7 +1320,7 @@ def run_recovery(args) -> dict:
                 f"  before {d}: mean={st['mean']:.5f} p99.9={st['p99_9']:.5f} "
                 f"max={st['max']:.4f} top1={st['top1']:.4f}"
             )
-        Path(args.work_dir, "before_eval.json").write_text(json.dumps(before, indent=1))
+        atomic_write_text(Path(args.work_dir, "before_eval.json"), json.dumps(before, indent=1))
 
     mid_steps = tuple(int(x) for x in str(args.mid_steps).split(",") if x.strip())
     eval_steps = tuple(int(x) for x in str(args.mid_eval_steps).split(",") if x.strip())
@@ -1309,7 +1345,7 @@ def run_recovery(args) -> dict:
     log(f"training peak VRAM (allocated) {peak} GB")
 
     trained_params = snapshot_params(exl3_modules, norm_modules)
-    torch.save(trained_params, os.path.join(args.work_dir, "trained_params.pt"))
+    atomic_torch_save(trained_params, os.path.join(args.work_dir, "trained_params.pt"))
 
     after = None
     gate_res = {"passed": False}
@@ -1384,7 +1420,7 @@ def run_recovery(args) -> dict:
             f"all_domains_dropped={gate_res.get('checks', {}).get('all_domains_dropped')}"
         )
         # persist selected alpha params
-        torch.save(
+        atomic_torch_save(
             {**selected_params, "alpha": sel["selected_alpha"]},
             os.path.join(args.work_dir, "trained_params_selected.pt"),
         )
@@ -1454,11 +1490,9 @@ def run_recovery(args) -> dict:
         "sec": round(time.time() - t0, 1),
     }
     out_stats = os.path.join(args.work_dir, "onq_stats.json")
-    Path(out_stats).write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    atomic_write_text(out_stats, json.dumps(stats, indent=1))
     if exported and args.out_dir:
-        Path(args.out_dir, "onq_stats.json").write_text(
-            json.dumps(stats, indent=1), encoding="utf-8"
-        )
+        atomic_write_text(Path(args.out_dir, "onq_stats.json"), json.dumps(stats, indent=1))
     log(
         f"done in {time.time() - t0:.0f}s; exported={exported}; peak VRAM {peak} GB; stats {out_stats}"
     )
@@ -1523,8 +1557,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--gate-min-rel-drop",
         type=float,
-        default=float(rec_gate.get("min_rel_drop", 0.0)),
-        help="minimum relative pooled mean KLD drop required by strict_gate (default 0.0)",
+        default=float(rec_gate.get("gate_min_rel_drop", rec_gate.get("min_rel_drop", 0.0))),
+        help="minimum relative pooled mean KLD drop required by strict_gate",
     )
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--no-eval", dest="eval", action="store_false", default=True)
@@ -1532,18 +1566,6 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.out_dir is None:
         args.out_dir = os.path.join(args.work_dir, "onq_export")
-    if args.rollout_targets is None:
-        candidates = [
-            os.path.join(args.work_dir, "teacher_rollout_top64.pt"),
-            os.path.join(args.work_dir, "..", "p2_work", "teacher_rollout_top64.pt"),
-        ]
-        found = [c for c in candidates if os.path.exists(c)]
-        if not found:
-            ap.error(
-                "rollout targets not found (expected work_dir/teacher_rollout_top64.pt "
-                "or ../p2_work/teacher_rollout_top64.pt); pass --rollout-targets explicitly"
-            )
-        args.rollout_targets = found[0]
     stats = run_recovery(args)
     if not args.export:
         return 0

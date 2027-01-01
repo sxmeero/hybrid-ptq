@@ -13,7 +13,14 @@ def log(prefix: str, msg: str) -> None:
 
 
 def load_score_module(score_py: str):
-    spec = importlib.util.spec_from_file_location("challenge_score", str(score_py))
+    from pathlib import Path
+
+    p = Path(score_py)
+    if not p.is_file():
+        raise FileNotFoundError(f"score module not found: {score_py}")
+    spec = importlib.util.spec_from_file_location("challenge_score", str(p))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load Python module spec from {score_py}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -247,6 +254,8 @@ def score_docs_kld(
         )
         n_pos += len(js)
     kl = np.concatenate(kl_parts) if kl_parts else np.zeros(0, np.float32)
+    if len(kl) == 0:
+        raise ValueError(f"score_docs_kld scored 0 positions across {len(doc_ids)} doc(s)")
     t1 = np.concatenate(t1_parts) if t1_parts else np.zeros(0, bool)
     nq = np.concatenate(nq_parts) if nq_parts else np.zeros(0, np.float32)
     np_ = np.concatenate(np_parts) if np_parts else np.zeros(0, np.float32)

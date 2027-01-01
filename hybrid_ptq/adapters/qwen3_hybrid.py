@@ -139,13 +139,22 @@ class Qwen3HybridAdapter(FamilyAdapter):
         return tc if isinstance(tc, dict) else config
 
     def geometry_shapes(self, config: dict) -> dict[str, tuple[int, ...]]:
+        if not isinstance(config, dict) or not config:
+            raise ValueError(
+                "geometry_shapes requires a non-empty Qwen3.5/Qwen3.8 config.json; "
+                "use build_qwen38_27b_spec() for offline Qwen3.8-27B solves."
+            )
         tc = self._text_cfg(config)
+        has_arch_id = bool(
+            config.get("architectures") or config.get("model_type") or tc.get("model_type")
+        )
+        if has_arch_id and not self.detect(Path("."), config):
+            raise ValueError(
+                "geometry_shapes rejected non-Qwen3.5/Qwen3.8 config "
+                f"(architectures={config.get('architectures')!r}, model_type={config.get('model_type')!r})."
+            )
         n_layers = int(tc.get("num_hidden_layers", 0) or 0)
         hidden = int(tc.get("hidden_size", 0) or 0)
-        if n_layers == 0 and hidden == 0:
-            # Qwen3.8-27B fallback (verified geometry)
-            n_layers = _QWEN38_27B["n_layers"]
-            hidden = _QWEN38_27B["hidden"]
         if n_layers != _QWEN38_27B["n_layers"] or hidden != _QWEN38_27B["hidden"]:
             raise ValueError(
                 f"geometry fallback only implemented for Qwen3.8-27B ({_QWEN38_27B['n_layers']}x"
@@ -235,18 +244,19 @@ class Qwen3HybridAdapter(FamilyAdapter):
 def build_qwen38_27b_spec() -> ModelSpec:
     """Verified Qwen3.8-27B geometry spec (offline solver verification / tests)."""
     adapter = Qwen3HybridAdapter()
-    shapes = adapter.geometry_shapes({})
+    cfg = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "num_hidden_layers": _QWEN38_27B["n_layers"],
+            "hidden_size": _QWEN38_27B["hidden"],
+            "vocab_size": _QWEN38_27B["vocab"],
+        },
+    }
+    shapes = adapter.geometry_shapes(cfg)
     spec = adapter.spec_from_shapes(
         shapes,
-        {
-            "architectures": ["Qwen3_5ForConditionalGeneration"],
-            "text_config": {
-                "model_type": "qwen3_5_text",
-                "num_hidden_layers": _QWEN38_27B["n_layers"],
-                "hidden_size": _QWEN38_27B["hidden"],
-                "vocab_size": _QWEN38_27B["vocab"],
-            },
-        },
+        cfg,
         model_name="Qwen/Qwen3.8-27B",
     )
     return spec

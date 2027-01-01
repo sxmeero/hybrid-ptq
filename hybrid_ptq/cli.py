@@ -27,11 +27,11 @@ HELP = """usage: python -m hybrid_ptq.cli <command> [options]
 
 commands:
   compile    global VRAM DP bit allocation -> EXL3 recipe
-  calibrate  calibrate lock [--seed N] | calibrate role-swap [options]
+  calibrate  calibrate lock [--seed N] | calibrate role-swap [options] | calibrate fit-prior [options]
   convert    streamed stock EXL3 conversion (ExLlamaV3 >= v1.7.6); --check-api
   recover    stabilized frozen-trellis OnQ-Scale recovery + accept gate
   export     stock EXL3 export / accounting / load verification
-  eval       unified eval suite (ppl,micro,cap50,kld256,kld574,speed,parity)
+  eval       unified eval suite (ppl,micro,cap50,kld256,kld574,kldheld,speed,parity)
 
 Run `<command> --help` for command-specific options.
 """
@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         return COMMANDS[cmd](rest)
-    except (ValueError, KeyError) as exc:
+    except (ValueError, KeyError, OSError, OverflowError, RuntimeError) as exc:
         msg = exc.args[0] if exc.args else str(exc)
         print(f"error: {msg}", file=sys.stderr)
         return 2

@@ -13,19 +13,22 @@ import os
 import shutil
 from pathlib import Path
 
-import torch
-from safetensors import safe_open
-from safetensors.torch import load_file, save_file
+from .atomic_io import atomic_write_text
 
 DTYPE_BYTES = {
+    "BOOL": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I8": 1,
+    "U8": 1,
     "F16": 2,
     "BF16": 2,
-    "F32": 4,
     "I16": 2,
-    "I32": 4,
-    "U8": 1,
     "U16": 2,
+    "F32": 4,
+    "I32": 4,
     "U32": 4,
+    "F64": 8,
     "I64": 8,
 }
 EXL3_SUFFIXES = (".trellis", ".suh", ".svh", ".mcg", ".mul1")
@@ -80,8 +83,16 @@ def group_of(key: str) -> str:
     return "text_trunk"
 
 
+def _dtype_size(dtype: str, key: str) -> int:
+    if dtype not in DTYPE_BYTES:
+        raise ValueError(f"unknown safetensors dtype {dtype!r} for tensor {key!r}")
+    return DTYPE_BYTES[dtype]
+
+
 def analyze_exl3(model_dir: str | Path) -> dict:
     """Exact EXL3 safetensors accounting (text file, resident VRAM excl host embed, BPW)."""
+    from safetensors import safe_open
+
     model_dir = str(model_dir)
     files = sorted(glob.glob(os.path.join(model_dir, "*.safetensors")))
     if not files:
@@ -92,10 +103,12 @@ def analyze_exl3(model_dir: str | Path) -> dict:
     }
     file_meta = []
     exl3_bases: dict[str, dict[str, tuple[str, int]]] = {}
+    base_file_md: dict[str, dict] = {}
     n_tensors = 0
     for f in files:
         metas = []
         with safe_open(f, framework="pt", device="cpu") as sf:
+            fmd = sf.metadata() or {}
             for k in sf.keys():
                 sl = sf.get_slice(k)
                 dt = sl.get_dtype()
@@ -106,6 +119,8 @@ def analyze_exl3(model_dir: str | Path) -> dict:
                 if k.endswith(EXL3_SUFFIXES):
                     base, part = k.rsplit(".", 1)
                     exl3_bases.setdefault(base, {})[part] = (dt, n)
+                    if base not in base_file_md:
+                        base_file_md[base] = fmd
         n_tensors += len(metas)
         file_meta.append((f, metas))
     counted = set()
@@ -117,14 +132,30 @@ def analyze_exl3(model_dir: str | Path) -> dict:
                     continue
                 counted.add(base)
                 parts = exl3_bases[base]
-                params = parts.get("suh", (None, 0))[1] * parts.get("svh", (None, 0))[1]
-                total_b = sum(DTYPE_BYTES.get(dt2, 1) * n2 for dt2, n2 in parts.values())
                 g = group_of(base)
+                if g == "ngram_sidecar":
+                    fmd = base_file_md.get(base, {})
+                    if "rows" in fmd and "row_dim" in fmd:
+                        params = int(fmd["rows"]) * int(fmd["row_dim"])
+                    elif "suh" in parts and "svh" in parts:
+                        params = parts["suh"][1] * parts["svh"][1]
+                    else:
+                        params = parts.get("trellis", (None, 0))[1]
+                else:
+                    if "suh" not in parts or "svh" not in parts:
+                        raise ValueError(
+                            f"non-sidecar EXL3 base {base!r} missing required .suh or .svh "
+                            f"(found parts: {sorted(parts)})"
+                        )
+                    params = parts["suh"][1] * parts["svh"][1]
+                total_b = sum(
+                    _dtype_size(dt2, f"{base}.{p2}") * n2 for p2, (dt2, n2) in parts.items()
+                )
                 by_group[g]["bytes"] += total_b
                 by_group[g]["params"] += params
             else:
                 g = group_of(k)
-                by_group[g]["bytes"] += DTYPE_BYTES.get(dt, 1) * n
+                by_group[g]["bytes"] += _dtype_size(dt, k) * n
                 by_group[g]["params"] += n
     text_bytes_excl_mtp = (
         by_group["text_trunk"]["bytes"] + by_group["embed"]["bytes"] + by_group["lm_head"]["bytes"]
@@ -168,9 +199,20 @@ def analyze_exl3(model_dir: str | Path) -> dict:
     }
 
 
-def fold_suh(suh: torch.Tensor, suh_mult: torch.Tensor) -> torch.Tensor:
+def fold_suh(suh, suh_mult):
     """Fold the 2-sided FP32 suh_mult into saved .suh (stock EXL3 has only one suh vector)."""
-    return (suh.float() * suh_mult.detach().float().cpu()).to(suh.dtype).contiguous()
+    import torch
+
+    if suh.ndim != 1:
+        raise ValueError(f"fold_suh requires 1-D suh tensor, got shape {tuple(suh.shape)}")
+    if tuple(suh_mult.shape) != tuple(suh.shape):
+        raise ValueError(
+            f"fold_suh shape mismatch: suh_mult {tuple(suh_mult.shape)} != suh {tuple(suh.shape)}"
+        )
+    out = (suh.float() * suh_mult.detach().float().cpu()).to(suh.dtype).contiguous()
+    if not torch.isfinite(out.float()).all().item():
+        raise ValueError("fold_suh produced non-finite values (e.g. FP16 overflow)")
+    return out
 
 
 def export_patched_model(
@@ -181,6 +223,16 @@ def export_patched_model(
     Files that contain no trainable/patched tensors (notably the 20.8 GB Qwen4 PLE
     n-gram sidecar) are hardlinked/copied without being read into host RAM.
     """
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    if not exl3_modules and not norm_modules:
+        raise ValueError("export_patched_model requires at least one exl3 or norm module to patch")
+    src_path = Path(src_dir).resolve()
+    out_path = Path(out_dir).resolve()
+    if out_path.is_relative_to(src_path):
+        raise ValueError(f"export out_dir ({out_path}) must not be inside src_dir ({src_path})")
     src_dir = str(src_dir)
     out_dir = str(out_dir)
     if os.path.exists(out_dir):
@@ -211,6 +263,7 @@ def export_patched_model(
                 continue
             with safe_open(s, framework="pt", device="cpu") as sf:
                 keys = set(sf.keys())
+                meta = sf.metadata()
             if not (keys & target_keys):
                 try:
                     os.link(s, dpath)
@@ -225,6 +278,10 @@ def export_patched_model(
                 if sk in d:
                     orig_dtype = d[sk].dtype
                     val = mod.svh.detach().float().to(orig_dtype).cpu().contiguous()
+                    if val.shape != d[sk].shape:
+                        raise ValueError(
+                            f"shape mismatch for {sk}: patched {tuple(val.shape)} != {tuple(d[sk].shape)}"
+                        )
                     if not torch.isfinite(val.float()).all().item():
                         raise ValueError(f"non-finite patched tensor before export: {sk}")
                     d[sk] = val
@@ -234,6 +291,10 @@ def export_patched_model(
                 suk = key + ".suh"
                 if suk in d and hasattr(mod, "suh_mult"):
                     val = fold_suh(d[suk], mod.suh_mult)
+                    if val.shape != d[suk].shape:
+                        raise ValueError(
+                            f"shape mismatch for {suk}: patched {tuple(val.shape)} != {tuple(d[suk].shape)}"
+                        )
                     if not torch.isfinite(val.float()).all().item():
                         raise ValueError(f"non-finite patched tensor before export: {suk}")
                     d[suk] = val
@@ -244,6 +305,10 @@ def export_patched_model(
                 if key in d:
                     orig_dtype = d[key].dtype
                     val = mod.weight.detach().float().to(orig_dtype).cpu().contiguous()
+                    if val.shape != d[key].shape:
+                        raise ValueError(
+                            f"shape mismatch for {key}: patched {tuple(val.shape)} != {tuple(d[key].shape)}"
+                        )
                     if not torch.isfinite(val.float()).all().item():
                         raise ValueError(f"non-finite patched tensor before export: {key}")
                     d[key] = val
@@ -251,10 +316,10 @@ def export_patched_model(
                     patched += 1
                     matched_keys.add(key)
             if changed:
-                save_file(d, dpath)
+                save_file(d, dpath, metadata=meta)
             del d
         missing = sorted(expected_keys - matched_keys)
-        if (exl3_modules or norm_modules) and (patched == 0 or missing):
+        if patched == 0 or missing:
             raise ValueError(
                 f"export_patched_model matched {patched} tensors; "
                 f"{len(missing)} expected key(s) missing from {src_dir}: {missing[:5]}"
@@ -270,9 +335,12 @@ def verify_stock_load(
     device: str = "cuda:0",
     test_forward: bool = True,
     expected_recurrent_layers: int | None = None,
+    trust_remote_code: bool = False,
 ) -> dict:
     """Load exported model with stock ExLlamaV3; verify stock keys and FP32 GDN state."""
+    import torch
     from exllamav3 import Config, Model
+    from safetensors import safe_open
 
     from . import fp32_state
 
@@ -299,7 +367,7 @@ def verify_stock_load(
     model.load(device)
     info = {
         "model_dir": model_dir,
-        "exllamav3_version": _get_exllamav3_version(),
+        "exllamav3_version": get_exllamav3_version(),
         "n_files": len(files),
         "custom_keys": custom,
         "recurrent_dtype": None,
@@ -308,9 +376,17 @@ def verify_stock_load(
         from transformers import AutoTokenizer
 
         try:
-            tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
-        except Exception:
-            tok = AutoTokenizer.from_pretrained(model_dir)
+            tok = AutoTokenizer.from_pretrained(
+                model_dir, trust_remote_code=bool(trust_remote_code)
+            )
+        except Exception as exc:
+            if not trust_remote_code:
+                raise ValueError(
+                    f"failed to load tokenizer from {model_dir} with trust_remote_code=False "
+                    f"({exc}); if this checkpoint uses custom tokenizer code (e.g. Qwen4), "
+                    "audit the repo and re-run with --trust-remote-code"
+                ) from exc
+            raise
         ids = tok("The quick brown fox jumps over", return_tensors="pt")["input_ids"].to(device)
         with torch.inference_mode():
             state = cache.get_new_state()
@@ -350,7 +426,7 @@ def verify_stock_load(
     return info
 
 
-def _get_exllamav3_version() -> str | None:
+def get_exllamav3_version() -> str | None:
     try:
         from importlib.metadata import version
 
@@ -360,11 +436,21 @@ def _get_exllamav3_version() -> str | None:
             import exllamav3
             from exllamav3 import version as vmod
 
-            return getattr(vmod, "__version__", None) or getattr(
-                exllamav3, "__version__", "unknown"
-            )
+            ver = getattr(vmod, "__version__", None) or getattr(exllamav3, "__version__", None)
+            if ver:
+                return str(ver)
+            import subprocess
+
+            src_dir = Path(exllamav3.__file__).resolve().parents[1]
+            return subprocess.check_output(
+                ["git", "-C", str(src_dir), "describe", "--tags", "--always"],
+                text=True,
+            ).strip()
         except Exception:
             return None
+
+
+_get_exllamav3_version = get_exllamav3_version
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -375,6 +461,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--resident-cap-gb", type=float, default=None)
     ap.add_argument("--expected-recurrent-layers", type=int, default=None)
+    ap.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        default=False,
+        help="allow executing custom tokenizer code from model-dir (audit repo first)",
+    )
     args = ap.parse_args(argv)
     res = analyze_exl3(args.model_dir)
     if args.resident_cap_gb is not None:
@@ -387,10 +479,11 @@ def main(argv: list[str] | None = None) -> int:
             args.model_dir,
             device=args.device,
             expected_recurrent_layers=args.expected_recurrent_layers,
+            trust_remote_code=bool(args.trust_remote_code),
         )
     print(json.dumps(res, indent=1))
     if args.out:
-        Path(args.out).write_text(json.dumps(res, indent=1), encoding="utf-8")
+        atomic_write_text(args.out, json.dumps(res, indent=1))
     if args.resident_cap_gb is not None and not res["resident_cap_ok"]:
         raise SystemExit(
             f"resident {res['resident_gb_excl_mtp_host_embed']} GB > cap {args.resident_cap_gb}"

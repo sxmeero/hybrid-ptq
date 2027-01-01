@@ -134,9 +134,162 @@ def _tensor_error_at(bits: float, base_err: float, ref_bits: float, gamma: float
     return float(base_err) * (2.0 ** (-float(gamma) * (float(bits) - float(ref_bits))))
 
 
+def _check_finite_nonneg(val, name: str) -> float:
+    try:
+        v = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"prior field {name} must be numeric, got {val!r}") from exc
+    if not math.isfinite(v) or v < 0.0:
+        raise ValueError(f"prior field {name} must be finite and >= 0, got {val!r}")
+    return v
+
+
+def _check_finite_pos(val, name: str) -> float:
+    try:
+        v = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"prior field {name} must be numeric, got {val!r}") from exc
+    if not math.isfinite(v) or v <= 0.0:
+        raise ValueError(f"prior field {name} must be finite and > 0, got {val!r}")
+    return v
+
+
+def validate_prior(prior: dict) -> dict:
+    """Validate prior schema, numeric invariants, allowed bitrates, and canonical role names."""
+    from ..adapters.base import ROLES
+
+    if not isinstance(prior, dict):
+        raise ValueError(f"prior must be a JSON object (dict), got {type(prior).__name__}")
+    valid_roles = set(ROLES)
+
+    # Bitrate lists
+    allowed_set = set(ALLOWED_BITRATES)
+    for key in (
+        "allowed_bits",
+        "allowed_bits_mid",
+        "allowed_bits_edge",
+        "allowed_bits_head",
+        "allowed_bits_trunk_upgrade",
+    ):
+        if key in prior and prior[key] is not None:
+            vals = prior[key]
+            if not isinstance(vals, list) or not vals:
+                raise ValueError(f"prior.{key} must be a non-empty list")
+            for b in vals:
+                bf = _check_finite_pos(b, f"{key}[]")
+                if bf not in allowed_set:
+                    raise ValueError(f"prior.{key} contains unsupported EXL3 bitrate {b!r}")
+
+    # Floors
+    floors = prior.get("floors", {})
+    if floors is not None and not isinstance(floors, dict):
+        raise ValueError("prior.floors must be a dict")
+    if isinstance(floors, dict):
+        if "head_bits" in floors and floors["head_bits"] is not None:
+            hb = _check_finite_pos(floors["head_bits"], "floors.head_bits")
+            ab = prior.get("allowed_bits")
+            if ab:
+                max_ab = max(float(x) for x in ab)
+                if hb > max_ab + 1e-9:
+                    raise ValueError(
+                        f"prior floors.head_bits ({hb}) exceeds max(allowed_bits) ({max_ab})"
+                    )
+        for fk in ("embed_bits", "mtp_bits", "vision_bits", "edge_min_bits"):
+            if fk in floors and floors[fk] is not None:
+                _check_finite_pos(floors[fk], f"floors.{fk}")
+        for rmap_key in ("role_min_bits", "role_max_bits"):
+            rmap = floors.get(rmap_key)
+            if rmap is not None:
+                if not isinstance(rmap, dict):
+                    raise ValueError(f"prior.floors.{rmap_key} must be a dict")
+                for rk, rv in rmap.items():
+                    if rk not in valid_roles:
+                        raise ValueError(f"unknown role {rk!r} in prior.floors.{rmap_key}")
+                    _check_finite_pos(rv, f"floors.{rmap_key}.{rk}")
+        r_allowed = floors.get("role_allowed_bits")
+        if r_allowed is not None:
+            if not isinstance(r_allowed, dict):
+                raise ValueError("prior.floors.role_allowed_bits must be a dict")
+            for rk, rvs in r_allowed.items():
+                if rk not in valid_roles:
+                    raise ValueError(f"unknown role {rk!r} in prior.floors.role_allowed_bits")
+                if not isinstance(rvs, list) or not rvs:
+                    raise ValueError(
+                        f"prior.floors.role_allowed_bits.{rk} must be a non-empty list"
+                    )
+                for b in rvs:
+                    bf = _check_finite_pos(b, f"floors.role_allowed_bits.{rk}[]")
+                    if bf not in allowed_set:
+                        raise ValueError(
+                            f"prior.floors.role_allowed_bits.{rk} contains unsupported bitrate {b!r}"
+                        )
+
+    # Role weights
+    rw = prior.get("role_weights")
+    if rw is not None:
+        if not isinstance(rw, dict):
+            raise ValueError("prior.role_weights must be a dict")
+        for rk, rv in rw.items():
+            if rk not in valid_roles:
+                raise ValueError(f"unknown role {rk!r} in prior.role_weights")
+            _check_finite_nonneg(rv, f"role_weights.{rk}")
+
+    # Proxy error prior
+    ppe = prior.get("proxy_error_prior")
+    if ppe is not None:
+        if not isinstance(ppe, dict):
+            raise ValueError("prior.proxy_error_prior must be a dict")
+        if "decay_gamma" in ppe:
+            _check_finite_pos(ppe["decay_gamma"], "proxy_error_prior.decay_gamma")
+        if "ref_bits" in ppe:
+            _check_finite_pos(ppe["ref_bits"], "proxy_error_prior.ref_bits")
+        bpr = ppe.get("base_per_role")
+        if bpr is not None:
+            if not isinstance(bpr, dict):
+                raise ValueError("prior.proxy_error_prior.base_per_role must be a dict")
+            for rk, rv in bpr.items():
+                if rk not in valid_roles:
+                    raise ValueError(
+                        f"unknown role {rk!r} in prior.proxy_error_prior.base_per_role"
+                    )
+                _check_finite_nonneg(rv, f"proxy_error_prior.base_per_role.{rk}")
+
+    # q exponent
+    if "q" in prior and prior["q"] is not None:
+        _check_finite_pos(prior["q"], "q")
+
+    # Depth curve
+    dc = prior.get("depth_curve")
+    if dc is not None:
+        if not isinstance(dc, dict):
+            raise ValueError("prior.depth_curve must be a dict")
+        mult = dc.get("mult")
+        if mult is not None:
+            if not isinstance(mult, list) or not mult:
+                raise ValueError("prior.depth_curve.mult must be a non-empty list")
+            for i, mv in enumerate(mult):
+                _check_finite_nonneg(mv, f"depth_curve.mult[{i}]")
+
+    # Byte model overheads
+    bm = prior.get("byte_model")
+    if bm is not None:
+        if not isinstance(bm, dict):
+            raise ValueError("prior.byte_model must be a dict")
+        for ok in ("overhead_per_tensor_bytes", "head_overhead_bytes", "marker_bytes_per_tensor"):
+            if ok in bm and bm[ok] is not None:
+                _check_finite_nonneg(bm[ok], f"byte_model.{ok}")
+
+    return prior
+
+
 def _tensor_cost(err: float, eb: float, q: float) -> float:
-    err = max(float(err), 0.0)
-    return float(eb * ((err / max(eb, 1e-12)) ** float(q)))
+    ef = float(err)
+    if not math.isfinite(ef) or ef < 0.0:
+        raise ValueError(f"proxy error must be finite and >= 0, got {err!r}")
+    qf = float(q)
+    if not math.isfinite(qf) or qf <= 0.0:
+        raise ValueError(f"exponent q must be finite and > 0, got {q!r}")
+    return float(eb * ((ef / max(eb, 1e-12)) ** qf))
 
 
 def _pareto_prune(states: dict[int, tuple[float, dict[str, float]]]):
@@ -230,41 +383,132 @@ def _expand_layer_choices(groups, compact) -> dict[str, float]:
     return out
 
 
+def _layer_frontier_fast(groups, bucket: int):
+    """Minkowski-sum convex frontier for wide MoE layers (e.g. 768 distinct experts).
+
+    Because per-tensor trellis MSE cost is convex in bitrate, sorting all per-tensor lower-hull
+    upgrade segments by marginal cost-drop per byte traces the exact lower convex hull of the
+    layer's additive (bytes, cost) frontier in O(M log M) time instead of O(G^3).
+    """
+    n_groups = len(groups)
+    cur_bits: list[float] = []
+    cur_b = 0
+    cur_x = 0.0
+    segments: list[tuple[float, int, int, float, float]] = []
+
+    for gi, (tensors, opts) in enumerate(groups):
+        m = len(tensors)
+        hull = _lower_hull([(int(o.data_bytes), float(o.bits), float(o.cost)) for o in opts])
+        if not hull:
+            raise ValueError(f"group {gi} has no feasible bitrate options")
+        b0, bits0, c0 = hull[0]
+        cur_bits.append(float(bits0))
+        cur_b += m * b0
+        cur_x += m * c0
+        for hi in range(len(hull) - 1):
+            ba, _sa, ca = hull[hi]
+            bb, sb, cb = hull[hi + 1]
+            db = m * (bb - ba)
+            dc = m * (cb - ca)
+            if db <= 0:
+                continue
+            slope = dc / float(db)
+            segments.append((slope, gi, db, dc, float(sb)))
+
+    # Most negative slope (largest cost drop per byte) first.
+    segments.sort(key=lambda s: s[0])
+
+    # Snapshot the best (min-cost) choice vector per bucket unit fb.
+    seen: dict[int, tuple[float, list[float]]] = {}
+    fb0 = max(1, (cur_b + bucket - 1) // bucket)
+    seen[fb0] = (cur_x, list(cur_bits))
+
+    for _slope, gi, db, dc, next_bits in segments:
+        cur_b += db
+        cur_x += dc
+        cur_bits[gi] = next_bits
+        fb = max(1, (cur_b + bucket - 1) // bucket)
+        prev = seen.get(fb)
+        if prev is None or cur_x < prev[0] - 1e-18:
+            seen[fb] = (cur_x, list(cur_bits))
+
+    fr: list[tuple[int, float, tuple]] = []
+    best = float("inf")
+    for fb in sorted(seen):
+        xl, bits_vec = seen[fb]
+        if xl < best - 1e-15:
+            compact = tuple(((float(bits_vec[gi]), len(groups[gi][0])),) for gi in range(n_groups))
+            fr.append((fb, xl, compact))
+            best = xl
+    return fr, groups
+
+
 def _layer_frontier(layer: LayerSpec, bucket: int):
     groups = _group_tensors(layer)
-    states: dict[int, tuple[float, tuple]] = {0: (0.0, ())}
+    if len(groups) > 32:
+        return _layer_frontier_fast(groups, bucket)
+    sub_bucket = max(1, int(bucket) // 4)
+    # states maps quantized byte key q -> (cost, exact_bytes, state_idx)
+    # back_tables[gi] maps state_idx -> (prev_state_idx, gch)
+    states: dict[int, tuple[float, int, int]] = {0: (0.0, 0, 0)}
+    back_tables: list[list[tuple[int, tuple]]] = []
+    min_b_so_far = 0
     for tensors, opts in groups:
         gf = _group_frontier(tensors, opts)
-        new_states: dict[int, tuple[float, tuple]] = {}
-        for b0, (x0, ch0) in states.items():
+        g_min_b = min(b1 for b1, _x1, _gch in gf)
+        min_b_so_far += g_min_b
+        new_states: dict[int, tuple[float, int, int, tuple]] = {}
+        for _q0, (x0, b0, idx0) in states.items():
             for b1, x1, gch in gf:
                 b = b0 + b1
+                # Reserve bucket 0 for exact minimum bytes so min_b never drifts upward.
+                q = 0 if b <= min_b_so_far else 1 + (b - min_b_so_far - 1) // sub_bucket
                 x = x0 + x1
-                prev = new_states.get(b)
-                if prev is None or x < prev[0] - 1e-18:
-                    new_states[b] = (x, ch0 + (gch,))
-        # prune exact Pareto frontier after each group (cost is additive within a layer)
+                prev = new_states.get(q)
+                if (
+                    prev is None
+                    or x < prev[0] - 1e-18
+                    or (abs(x - prev[0]) <= 1e-18 and b < prev[1])
+                ):
+                    new_states[q] = (x, b, idx0, gch)
+        # Pareto prune on quantized byte key q (cost is additive within a layer)
         states = {}
+        back_table: list[tuple[int, tuple]] = []
         best = float("inf")
-        for b in sorted(new_states):
-            x, ch = new_states[b]
+        for q in sorted(new_states):
+            x, b, prev_idx, gch = new_states[q]
             if x < best - 1e-15:
-                states[b] = (x, ch)
+                new_idx = len(back_table)
+                back_table.append((prev_idx, gch))
+                states[q] = (x, b, new_idx)
                 best = x
+        back_tables.append(back_table)
+
+    def _reconstruct(final_idx: int) -> tuple:
+        if not back_tables:
+            return ()
+        seq: list[tuple | None] = [None] * len(back_tables)
+        idx = final_idx
+        for gi in range(len(back_tables) - 1, -1, -1):
+            prev_idx, gch = back_tables[gi][idx]
+            seq[gi] = gch
+            idx = prev_idx
+        return tuple(seq)
+
     # round layer bytes up to bucket units; keep the min-cost option per rounded bucket
     fr: list[tuple[int, float, tuple]] = []
-    seen: dict[int, tuple[float, tuple]] = {}
-    for bytes_exact, (xl, ch) in states.items():
+    seen: dict[int, tuple[float, int]] = {}
+    for _q, (xl, bytes_exact, sidx) in states.items():
         fb = max(1, (bytes_exact + bucket - 1) // bucket)
         prev = seen.get(fb)
         if prev is None or xl < prev[0] - 1e-18:
-            seen[fb] = (xl, ch)
-    # keep strictly decreasing cost across increasing fb
+            seen[fb] = (xl, sidx)
+    # keep strictly decreasing cost across increasing fb; reconstruct choices once per survivor
     best = float("inf")
     for fb in sorted(seen):
-        xl, ch = seen[fb]
+        xl, sidx = seen[fb]
         if xl < best - 1e-15:
-            fr.append((fb, xl, ch))
+            fr.append((fb, xl, _reconstruct(sidx)))
             best = xl
     return fr, groups
 
@@ -274,6 +518,8 @@ def _allocate_dp(
     data_budget_bytes: int,
     max_buckets: int = 4096,
 ) -> tuple[dict[str, float], int, float]:
+    if not layers:
+        raise ValueError("cannot allocate DP on empty layers list")
     if data_budget_bytes <= 0:
         raise ValueError("resident budget too small after overhead")
     bucket = max(1, int(math.ceil(data_budget_bytes / max_buckets)))
@@ -577,27 +823,52 @@ def compile_allocation(
     safety_margin_gb: float = 0.002,
     allowed_bits_trunk: list[float] | None = None,
     head_bits: float | None = None,
+    allow_partial_proxy: bool = False,
 ) -> dict:
     """Solve the global DP and return allocation dict + recipe YAML + floor checks."""
+    validate_prior(prior)
+    rb_gb = float(resident_budget_gb)
+    sm_gb = float(safety_margin_gb)
+    if not math.isfinite(rb_gb) or rb_gb <= 0.0:
+        raise ValueError(f"resident_budget_gb must be finite and > 0, got {resident_budget_gb!r}")
+    if not math.isfinite(sm_gb) or sm_gb < 0.0:
+        raise ValueError(f"safety_margin_gb must be finite and >= 0, got {safety_margin_gb!r}")
     floors = prior.get("floors", {})
     head_floor = float(floors.get("head_bits", 6.0))
     head_target = head_floor if head_bits is None else float(head_bits)
     embed_bits = float(floors.get("embed_bits", 16.0))
     mtp_bits = float(floors.get("mtp_bits", 5.0))
     vision_bits = float(floors.get("vision_bits", 6.0))
-    if head_floor < 6.0 - 1e-9:
+    if not math.isfinite(head_floor) or head_floor < 6.0 - 1e-9:
         raise ValueError(f"prior lm_head floor {head_floor} violates hard >=6-bit invariant")
-    if head_target < head_floor - 1e-9:
+    if not math.isfinite(head_target) or head_target < head_floor - 1e-9:
         raise ValueError(f"lm_head target {head_target} below prior floor {head_floor}")
     if head_target not in ALLOWED_BITRATES:
         raise ValueError(f"lm_head target {head_target} not in allowed EXL3 bitrates")
     allowed_head = floors.get("allowed_bits_head") or prior.get("allowed_bits_head")
     if allowed_head and float(head_target) not in {float(x) for x in allowed_head}:
         raise ValueError(f"lm_head target {head_target} not in allowed head targets {allowed_head}")
-    if abs(embed_bits - 16.0) > 1e-9:
+    if not math.isfinite(embed_bits) or abs(embed_bits - 16.0) > 1e-9:
         raise ValueError(f"prior embed bits {embed_bits} violates host BF16 (-eb 16) invariant")
-    if mtp_bits < 5.0 - 1e-9:
+    if not math.isfinite(mtp_bits) or mtp_bits < 5.0 - 1e-9:
         raise ValueError(f"prior MTP floor {mtp_bits} violates hard >=5-bit invariant")
+    if not math.isfinite(vision_bits) or vision_bits <= 0.0:
+        raise ValueError(f"prior vision_bits must be finite and > 0, got {vision_bits!r}")
+    if proxy_errors is not None:
+        if not proxy_errors:
+            raise ValueError("proxy_errors is empty; pass proxy_errors=None to use prior only")
+        trunk_names = {t.name for t in spec.trunk()}
+        matched = len(trunk_names & set(proxy_errors.keys()))
+        if matched == 0:
+            raise ValueError(
+                f"proxy_errors matched 0/{len(trunk_names)} trunk tensors "
+                "(check key naming or adapter)"
+            )
+        if not allow_partial_proxy and matched < len(trunk_names):
+            raise ValueError(
+                f"proxy_errors matched only {matched}/{len(trunk_names)} trunk tensors; "
+                "pass allow_partial_proxy=True (--allow-partial-proxy) to allow fallback"
+            )
     bm = prior.get("byte_model", {})
     per_tensor_overhead = int(bm.get("overhead_per_tensor_bytes", 165193))
     analytic_overhead = str(bm.get("overhead_mode", "flat")) == "analytic_suh_svh"
@@ -649,20 +920,20 @@ def compile_allocation(
 
     # invariant checks
     if head is not None:
+        if head.name not in choices:
+            raise ValueError("lm_head not inside DP choices")
         hk = float(choices[head.name])
         if hk < head_floor - 1e-9:
-            raise AssertionError(f"lm_head K={hk} violates >= {head_floor} floor")
+            raise ValueError(f"lm_head K={hk} violates >= {head_floor} floor")
         if abs(hk - head_target) > 1e-9:
-            raise AssertionError(f"lm_head K={hk} != target {head_target}")
-        if head.name not in choices:
-            raise AssertionError("lm_head not inside DP choices")
+            raise ValueError(f"lm_head K={hk} != target {head_target}")
     for k, v in choices.items():
         if float(v) not in ALLOWED_BITRATES and float(v) not in prior.get(
             "allowed_bits", ALLOWED_BITRATES
         ):
-            raise AssertionError(f"{k}: bitrate {v} not allowed")
+            raise ValueError(f"{k}: bitrate {v} not allowed")
     if predicted_resident_bytes > int(round(float(resident_budget_gb) * 1e9)):
-        raise AssertionError(
+        raise ValueError(
             f"predicted resident {predicted_resident_bytes / 1e9:.4f} GB > budget {resident_budget_gb} GB"
         )
 
@@ -802,6 +1073,8 @@ def recipe_yaml(
         lines.append(f"achieved_bpw: {target_bpw:g}")
     lines.append("tensors:")
     for name in sorted(choices):
+        if not include_head and (name == "lm_head" or name.startswith("lm_head.")):
+            continue
         k = float(choices[name])
         ks = str(int(k)) if k.is_integer() else f"{k:g}"
         lines.append(f"  {name}: {ks}")
@@ -843,11 +1116,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="offline solve for Qwen3.8-27B verified geometry (no model dir needed)",
     )
+    ap.add_argument(
+        "--allow-geometry-fallback",
+        action="store_true",
+        default=False,
+        help="allow config-only geometry fallback when model-dir has no safetensors",
+    )
+    ap.add_argument(
+        "--allow-partial-proxy",
+        action="store_true",
+        default=False,
+        help="allow --proxy-log matching <100%% of trunk tensors (fallback to prior for rest)",
+    )
     args = ap.parse_args(argv)
 
     from ..adapters import get_adapter, load_prior
     from ..adapters.qwen3_hybrid import build_qwen38_27b_spec
 
+    if args.geometry_27b and args.model_dir:
+        raise ValueError("--geometry-27b and --model-dir are mutually exclusive")
     if args.geometry_27b:
         if args.adapter is not None and args.adapter != "qwen3_hybrid":
             raise ValueError(
@@ -859,7 +1146,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.model_dir:
             ap.error("--model-dir or --geometry-27b required")
         adapter = get_adapter(args.model_dir, args.adapter)
-        spec = adapter.load_model_spec(args.model_dir, allow_geometry_fallback=True)
+        spec = adapter.load_model_spec(
+            args.model_dir, allow_geometry_fallback=bool(args.allow_geometry_fallback)
+        )
     prior_path = (
         Path(args.prior)
         if args.prior
@@ -926,6 +1215,7 @@ def main(argv: list[str] | None = None) -> int:
         adapter=adapter,
         allowed_bits_trunk=trunk_allowed,
         head_bits=args.head_bits,
+        allow_partial_proxy=bool(args.allow_partial_proxy),
     )
     Path(args.out_recipe).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_recipe).write_text(res["recipe_yaml"], encoding="utf-8")

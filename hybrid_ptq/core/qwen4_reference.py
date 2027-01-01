@@ -20,6 +20,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .atomic_io import atomic_write_text
+
 
 def log(msg: str, prefix: str = "qwen4-ref") -> None:
     print(f"[{prefix} {time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -168,7 +170,7 @@ def write_kld_golden(
     docs: list[dict],
     hidden_rows: list[torch.Tensor],
     lm_head,
-    n_vocab: int = 248320,
+    n_vocab: int | None = None,
     top: int = 512,
     device: int = 0,
     chunk_rows: int = 32,
@@ -177,6 +179,8 @@ def write_kld_golden(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     assert len(docs) == len(hidden_rows)
+    if n_vocab is None:
+        n_vocab = int(getattr(lm_head, "out_features", 0) or 248320)
     doc_rows = []
     row_offsets = []
     total_rows = 0
@@ -258,7 +262,7 @@ def write_kld_golden(
         "docs": [{k: v for k, v in d.items() if k != "n_rows"} for d in doc_rows],
         "note": "Held-out eval_data slice; unquantized ExLlamaV3 FP16 trunk hidden states + lm_head",
     }
-    (out_dir / "kld.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    atomic_write_text(out_dir / "kld.json", json.dumps(meta, indent=1))
     log(
         f"wrote golden {out_dir}: docs={len(docs)} rows={total_rows} vocab={n_vocab} "
         f"tokens={int(all_tokens.size)}"
@@ -277,14 +281,21 @@ def build_golden(
     start_offset: int = 16384,
     top: int = 512,
     device: int = 0,
+    trust_remote_code: bool = False,
 ) -> dict:
     from transformers import AutoTokenizer
 
     t0 = time.time()
     try:
-        tok = AutoTokenizer.from_pretrained(hf_dir, trust_remote_code=True)
-    except Exception:
-        tok = AutoTokenizer.from_pretrained(hf_dir)
+        tok = AutoTokenizer.from_pretrained(hf_dir, trust_remote_code=bool(trust_remote_code))
+    except Exception as exc:
+        if not trust_remote_code:
+            raise ValueError(
+                f"failed to load tokenizer from {hf_dir} with trust_remote_code=False ({exc}); "
+                "if this model uses custom tokenizer code (e.g. Qwen4), audit the repo and "
+                "re-run with --trust-remote-code"
+            ) from exc
+        raise
     docs = build_heldout_docs(
         eval_dir,
         tok,
@@ -298,9 +309,15 @@ def build_golden(
         hf_dir, ngram_file, [d["tokens"] for d in docs], device=device
     )
     config, lm_head = build_lm_head(hf_dir, device=device)
+    vocab_size = int(
+        getattr(lm_head, "out_features", 0)
+        or getattr(config, "vocab_size", 0)
+        or getattr(getattr(config, "text_config", None), "vocab_size", 0)
+        or 248320
+    )
     try:
         meta = write_kld_golden(
-            out_dir, docs, hidden_rows, lm_head, n_vocab=248320, top=top, device=device
+            out_dir, docs, hidden_rows, lm_head, n_vocab=vocab_size, top=top, device=device
         )
     finally:
         lm_head.unload()
@@ -309,7 +326,7 @@ def build_golden(
         torch.cuda.empty_cache()
     meta["elapsed_sec"] = round(time.time() - t0, 1)
     meta_path = Path(out_dir) / "build_meta.json"
-    meta_path.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    atomic_write_text(meta_path, json.dumps(meta, indent=1))
     return meta
 
 
@@ -327,6 +344,12 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--start-offset", type=int, default=16384)
     g.add_argument("--top", type=int, default=512)
     g.add_argument("--device", type=int, default=0)
+    g.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        default=False,
+        help="allow executing custom tokenizer code from hf-dir (audit repo first)",
+    )
     args = ap.parse_args(argv)
     if args.cmd == "build-golden":
         res = build_golden(
@@ -340,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
             start_offset=args.start_offset,
             top=args.top,
             device=args.device,
+            trust_remote_code=bool(args.trust_remote_code),
         )
         print(json.dumps(res, indent=1))
         return 0

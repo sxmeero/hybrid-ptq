@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hybrid-ptq"
-version = "1.0.1"
+version = "1.0.2"
 description = "Single-GPU stock-EXL3 quantization with VRAM-aware DP bit allocation, family priors, and OnQ-Scale recovery"
 readme = "README.md"
 license = "MIT"
@@ -59,6 +59,7 @@ Models = "https://huggingface.co/sxmeero"
 
 [tool.setuptools.packages.find]
 include = ["hybrid_ptq*"]
+exclude = ["hybrid_ptq.tests*"]
 
 [tool.setuptools.package-data]
 "hybrid_ptq.priors" = ["*.json"]

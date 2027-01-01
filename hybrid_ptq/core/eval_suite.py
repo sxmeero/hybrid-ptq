@@ -6,9 +6,9 @@ Tasks:
   cap50      50-item capability eval (GSM8K max 512, Python max 128, greedy)
   kld256     public_256_fix 513-cell KLD (58 docs, 11,340 positions)
   kld574     matched 574-doc <=8K KLD (645,289 positions)
+  kldheld    held-out golden 513-cell KLD (--golden-heldout)
   speed      L4 decode tok/s at ~4K context, 512 tokens, FP32 GDN state + q8 / q4 attention KV
   parity     1-chunk EXL3-vs-HF NLL parity check
-  card       auto model-card JSON/MD from collected result files
 
 Runtime invariants everywhere: Cache(recurrent_dtype=torch.float) -> FP32 GDN state ALWAYS;
 attention KV cache may be quantized (q8/q4) for speed runs.  KLD/PPL/generation use fp16 KV to
@@ -26,10 +26,10 @@ import re
 import time
 from pathlib import Path
 
-import torch
-import torch.nn.functional as F
-
 from . import fp32_state, kld_utils
+from .atomic_io import atomic_write_text
+
+VALID_TASKS = ("ppl", "micro", "cap50", "kld256", "kld574", "kldheld", "speed", "parity")
 
 MICRO_PROMPTS = [
     ("What is 37 * 24? Answer with just the number.", "888"),
@@ -126,7 +126,7 @@ def extract_python_candidate(answer: str) -> str:
             ans = lines[-1].strip()
     ans = ans.strip().strip("`").strip()
     if ans.endswith("."):
-        ans = ans[:-1].rstrip()
+        ans = ans[:-1].rstrip().strip("`").strip()
     return ans
 
 
@@ -168,6 +168,9 @@ def load_exl3(
     use_cache: bool = True,
     ngram_ram: bool | None = None,
 ):
+    if kv_bits is not None and int(kv_bits) not in (4, 8):
+        raise ValueError(f"kv_bits must be 4 or 8 (or None for fp16), got {kv_bits!r}")
+    import torch
     from exllamav3 import Cache, Config, Model, Tokenizer
     from exllamav3.cache import CacheLayer_quant
 
@@ -218,21 +221,32 @@ def load_exl3(
     return config, model, tokenizer, cache
 
 
-@torch.no_grad()
-def chunk_nll_from_logits(
-    logits: torch.Tensor, target: torch.Tensor, slice_size: int = 128
-) -> tuple[float, int]:
+def _safe_ppl_exp(nll: float, count: int, label: str) -> float:
+    if count <= 0:
+        raise ValueError(f"{label}: scored 0 tokens")
+    if not math.isfinite(nll):
+        raise ValueError(f"{label}: non-finite NLL {nll!r}")
+    avg = nll / count
+    if not math.isfinite(avg) or avg > 700.0:
+        raise ValueError(f"{label}: NLL/token {avg!r} overflows exp()")
+    return round(math.exp(avg), 4)
+
+
+def chunk_nll_from_logits(logits, target, slice_size: int = 128) -> tuple[float, int]:
+    import torch
+    import torch.nn.functional as F
+
     nll = 0.0
     n = logits.shape[0]
-    for s in range(0, n, slice_size):
-        e = min(s + slice_size, n)
-        lp = F.log_softmax(logits[s:e].float(), dim=-1)
-        tgt = target[s:e]
-        nll += float(-lp.gather(1, tgt.unsqueeze(1)).sum().item())
+    with torch.no_grad():
+        for s in range(0, n, slice_size):
+            e = min(s + slice_size, n)
+            lp = F.log_softmax(logits[s:e].float(), dim=-1)
+            tgt = target[s:e]
+            nll += float(-lp.gather(1, tgt.unsqueeze(1)).sum().item())
     return nll, n
 
 
-@torch.no_grad()
 def eval_ppl(
     model,
     tokenizer_hf,
@@ -242,91 +256,105 @@ def eval_ppl(
     first: int = 512,
     device: str = "cuda:0",
 ):
+    import torch
+
     out = {}
-    for name, fname in (("wt2", "wt2_eval.txt"), ("code", "code_eval.txt")):
-        text = (eval_dir / fname).read_text(encoding="utf-8")
-        ids = tokenizer_hf(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
-        nll8 = nll16 = nll_old8 = nll_old16 = 0.0
-        c8 = c16 = co8 = co16 = 0
-        t0 = time.time()
-        for ci in range(n_chunks):
-            s = ci * chunk_len
-            if s + chunk_len > ids.numel():
-                break
-            chunk = ids[s : s + chunk_len].unsqueeze(0).to(device)
-            logits = model.forward(chunk, {"attn_mode": "flash_attn_nc"})
-            if logits.dim() == 3:
-                logits = logits[0]
-            v, c = chunk_nll_from_logits(
-                logits[first - 1 : chunk_len - 1], chunk[0, first:chunk_len]
-            )
-            vo, co = chunk_nll_from_logits(
-                logits[first : chunk_len - 1], chunk[0, first + 1 : chunk_len]
-            )
-            nll16 += v
-            c16 += c
-            nll_old16 += vo
-            co16 += co
-            if ci < 8:
-                nll8 += v
-                c8 += c
-                nll_old8 += vo
-                co8 += co
-            del logits
-        if c16 == 0:
-            raise ValueError(
-                f"eval_ppl scored 0 tokens for {name} "
-                f"(ids={ids.numel()}, chunk_len={chunk_len}, first={first}, n_chunks={n_chunks})"
-            )
-        out[name] = {
-            "ppl8": round(math.exp(nll8 / c8), 4),
-            "ppl16": round(math.exp(nll16 / c16), 4),
-            "nll16": round(nll16, 4),
-            "tokens16": c16,
-            "ppl16_old511": round(math.exp(nll_old16 / max(co16, 1)), 4),
-            "sec": round(time.time() - t0, 1),
-        }
+    with torch.no_grad():
+        for name, fname in (("wt2", "wt2_eval.txt"), ("code", "code_eval.txt")):
+            text = (eval_dir / fname).read_text(encoding="utf-8")
+            ids = tokenizer_hf(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
+            nll8 = nll16 = nll_old8 = nll_old16 = 0.0
+            c8 = c16 = co8 = co16 = 0
+            t0 = time.time()
+            for ci in range(n_chunks):
+                s = ci * chunk_len
+                if s + chunk_len > ids.numel():
+                    break
+                chunk = ids[s : s + chunk_len].unsqueeze(0).to(device)
+                logits = model.forward(chunk, {"attn_mode": "flash_attn_nc"})
+                if logits.dim() == 3:
+                    logits = logits[0]
+                v, c = chunk_nll_from_logits(
+                    logits[first - 1 : chunk_len - 1], chunk[0, first:chunk_len]
+                )
+                vo, co = chunk_nll_from_logits(
+                    logits[first : chunk_len - 1], chunk[0, first + 1 : chunk_len]
+                )
+                nll16 += v
+                c16 += c
+                nll_old16 += vo
+                co16 += co
+                if ci < 8:
+                    nll8 += v
+                    c8 += c
+                    nll_old8 += vo
+                    co8 += co
+                del logits
+            if c16 == 0:
+                raise ValueError(
+                    f"eval_ppl scored 0 tokens for {name} "
+                    f"(ids={ids.numel()}, chunk_len={chunk_len}, first={first}, n_chunks={n_chunks})"
+                )
+            out[name] = {
+                "ppl8": _safe_ppl_exp(nll8, c8, f"{name}/ppl8") if c8 > 0 else None,
+                "ppl16": _safe_ppl_exp(nll16, c16, f"{name}/ppl16"),
+                "nll16": round(nll16, 4),
+                "tokens16": c16,
+                "ppl16_old511": (
+                    _safe_ppl_exp(nll_old16, co16, f"{name}/ppl16_old511") if co16 > 0 else None
+                ),
+                "sec": round(time.time() - t0, 1),
+            }
     return out
 
 
-@torch.no_grad()
 def eval_ppl_hf(
-    hf_dir: str, eval_dir: Path, n_chunks: int = 1, chunk_len: int = 1024, first: int = 512
+    hf_dir: str,
+    eval_dir: Path,
+    n_chunks: int = 1,
+    chunk_len: int = 1024,
+    first: int = 512,
+    trust_remote_code: bool = False,
 ):
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    import torch
+    from transformers import AutoModelForCausalLM
 
-    tok = AutoTokenizer.from_pretrained(hf_dir)
+    tok = load_hf_tokenizer(hf_dir, trust_remote_code=trust_remote_code)
     model = AutoModelForCausalLM.from_pretrained(
-        hf_dir, dtype=torch.bfloat16, device_map="cuda:0"
+        hf_dir,
+        dtype=torch.bfloat16,
+        device_map="cuda:0",
+        trust_remote_code=bool(trust_remote_code),
     ).eval()
     out = {}
-    for name, fname in (("wt2", "wt2_eval.txt"), ("code", "code_eval.txt")):
-        text = (eval_dir / fname).read_text(encoding="utf-8")
-        ids = tok(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
-        nll = 0.0
-        cnt = 0
-        for ci in range(n_chunks):
-            s = ci * chunk_len
-            if s + chunk_len > ids.numel():
-                break
-            chunk = ids[s : s + chunk_len].unsqueeze(0).cuda()
-            logits = model(input_ids=chunk, use_cache=False).logits[0]
-            v, c = chunk_nll_from_logits(
-                logits[first - 1 : chunk_len - 1], chunk[0, first:chunk_len]
-            )
-            nll += v
-            cnt += c
-            del logits
-        if cnt == 0:
-            raise ValueError(
-                f"eval_ppl_hf scored 0 tokens for {name} "
-                f"(ids={ids.numel()}, chunk_len={chunk_len}, first={first}, n_chunks={n_chunks})"
-            )
-        out[name] = {
-            "ppl": round(math.exp(nll / cnt), 4),
-            "nll": round(nll, 4),
-            "tokens": cnt,
-        }
+    with torch.no_grad():
+        for name, fname in (("wt2", "wt2_eval.txt"), ("code", "code_eval.txt")):
+            text = (eval_dir / fname).read_text(encoding="utf-8")
+            ids = tok(text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
+            nll = 0.0
+            cnt = 0
+            for ci in range(n_chunks):
+                s = ci * chunk_len
+                if s + chunk_len > ids.numel():
+                    break
+                chunk = ids[s : s + chunk_len].unsqueeze(0).cuda()
+                logits = model(input_ids=chunk, use_cache=False).logits[0]
+                v, c = chunk_nll_from_logits(
+                    logits[first - 1 : chunk_len - 1], chunk[0, first:chunk_len]
+                )
+                nll += v
+                cnt += c
+                del logits
+            if cnt == 0:
+                raise ValueError(
+                    f"eval_ppl_hf scored 0 tokens for {name} "
+                    f"(ids={ids.numel()}, chunk_len={chunk_len}, first={first}, n_chunks={n_chunks})"
+                )
+            out[name] = {
+                "ppl": _safe_ppl_exp(nll, cnt, f"{name}/hf"),
+                "nll": round(nll, 4),
+                "tokens": cnt,
+            }
     del model
     torch.cuda.empty_cache()
     return out
@@ -351,24 +379,40 @@ def make_generator(model, tokenizer, cache):
     )
 
 
-def load_hf_tokenizer(path):
+def load_hf_tokenizer(path, trust_remote_code: bool = False):
     from transformers import AutoTokenizer
 
     try:
-        return AutoTokenizer.from_pretrained(path, trust_remote_code=True)
-    except Exception:
-        return AutoTokenizer.from_pretrained(path)
+        return AutoTokenizer.from_pretrained(path, trust_remote_code=bool(trust_remote_code))
+    except Exception as exc:
+        if not trust_remote_code:
+            raise ValueError(
+                f"failed to load tokenizer from {path} with trust_remote_code=False ({exc}); "
+                "if this model uses custom tokenizer code (e.g. Qwen4), audit the repo and "
+                "re-run with --trust-remote-code"
+            ) from exc
+        raise
 
 
-def render_chat(tokenizer, prompt: str) -> str:
+def render_chat(tokenizer, prompt: str, trust_remote_code: bool = False) -> str:
     if getattr(tokenizer, "hf_tokenizer", None) is None:
-        tokenizer.hf_tokenizer = load_hf_tokenizer(tokenizer.config.directory)
-    return tokenizer.hf_tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt}],
-        add_generation_prompt=True,
-        tokenize=False,
-        enable_thinking=False,
-    )
+        tokenizer.hf_tokenizer = load_hf_tokenizer(
+            tokenizer.config.directory, trust_remote_code=trust_remote_code
+        )
+    msgs = [{"role": "user", "content": prompt}]
+    try:
+        return tokenizer.hf_tokenizer.apply_chat_template(
+            msgs,
+            add_generation_prompt=True,
+            tokenize=False,
+            enable_thinking=False,
+        )
+    except TypeError:
+        return tokenizer.hf_tokenizer.apply_chat_template(
+            msgs,
+            add_generation_prompt=True,
+            tokenize=False,
+        )
 
 
 def stop_token_ids(tokenizer) -> list[int]:
@@ -529,7 +573,11 @@ def eval_speed(
     prompt_n = int((last or {}).get("prompt_tokens", int(ids.shape[-1])))
     if actual <= 0:
         raise RuntimeError(f"speed eval generated no tokens (last={last!r})")
-    decode_sec = max(total_sec - prefill_sec, 1e-6)
+    decode_sec = total_sec - prefill_sec
+    if decode_sec <= 0.0:
+        raise ValueError(
+            f"invalid speed timing: total_sec ({total_sec:.6f}) <= prefill_sec ({prefill_sec:.6f})"
+        )
     decode_tokens = max(actual - 1, 1)
     return {
         "speed_prompt_tokens": prompt_n,
@@ -556,6 +604,7 @@ def run_speed_kv(
     prompt_tokens: int = 4000,
     gen_tokens: int = 512,
     ngram_modes: list[str] | None = None,
+    trust_remote_code: bool = False,
 ) -> dict:
     """L4 decode tok/s with FP32 GDN state + quantized attention KV (q8 / q4).
 
@@ -563,6 +612,8 @@ def run_speed_kv(
     armed run writes the primary speed_kv* keys (and sets ngram_mode="ram"); the disk run
     writes speed_kv*_ngram_disk. None preserves the legacy default (no explicit override).
     """
+    import torch
+
     out = {}
     modes = list(ngram_modes) if ngram_modes else [None]
     for mi, mode in enumerate(modes):
@@ -578,6 +629,9 @@ def run_speed_kv(
                 kv_bits=int(kv),
                 use_cache=True,
                 ngram_ram=ngram_ram,
+            )
+            tokenizer.hf_tokenizer = load_hf_tokenizer(
+                model_dir, trust_remote_code=trust_remote_code
             )
             gen = make_generator(model, tokenizer, cache)
             res = eval_speed(
@@ -602,6 +656,7 @@ def run_speed_kv(
             use_cache=True,
             ngram_ram=ngram_ram,
         )
+        tokenizer.hf_tokenizer = load_hf_tokenizer(model_dir, trust_remote_code=trust_remote_code)
         gen = make_generator(model, tokenizer, cache)
         res = eval_speed(
             gen, tokenizer, prompt_tokens=prompt_tokens, gen_tokens=gen_tokens, kv_bits=None
@@ -634,6 +689,8 @@ def eval_public_kld(
     prefill_chunk: int = 4096,
 ) -> dict:
     """Score golden docs (filtered by doc tokens <= max_tokens) with 513-cell KLD."""
+    import torch
+
     score_mod = kld_utils.load_score_module(score_py)
     ref = score_mod.Reference(golden_dir)
     all_ids = list(range(ref.n_docs))
@@ -678,7 +735,7 @@ def eval_public_kld(
     if kl is None:
         kl = {k: summary.pop(k) for k in ("mean", "median", "p99", "p99_9", "max") if k in summary}
     report = {
-        "label": label or os.path.basename(str(model_dir).rstrip("/")),
+        "label": label or Path(model_dir).resolve().name,
         "model_dir": str(model_dir),
         "golden_dir": golden_dir,
         "positions": int(summary.get("positions", 0)),
@@ -747,16 +804,26 @@ def write_model_card(out_path: str | Path, title: str, payload: dict) -> None:
 
 
 def run_tasks(args) -> dict:
-    tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    import torch
+
+    tasks = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
+    if not tasks:
+        raise ValueError(f"--tasks must be non-empty; valid tasks: {list(VALID_TASKS)}")
+    unknown = [t for t in tasks if t not in VALID_TASKS]
+    if unknown:
+        raise ValueError(f"unknown eval task(s): {unknown}; valid tasks: {list(VALID_TASKS)}")
+    if "parity" in tasks and not args.parity_hf:
+        raise ValueError("--parity-hf is required when 'parity' task is requested")
+    trust_remote_code = bool(getattr(args, "trust_remote_code", False))
     eval_dir = Path(args.eval_dir)
     result = {
-        "label": args.label or os.path.basename(str(args.model_dir).rstrip("/")),
+        "label": args.label or Path(args.model_dir).resolve().name,
         "model_dir": str(args.model_dir),
         "tasks": sorted(tasks),
         "runtime": {"gdn_recurrent_dtype": "fp32", "attention_kv_quant": [4, 8]},
     }
     t0 = time.time()
-    tok_hf = load_hf_tokenizer(args.model_dir)
+    tok_hf = load_hf_tokenizer(args.model_dir, trust_remote_code=trust_remote_code)
     need_gen = bool(set(tasks) & {"micro", "cap50"})
     need_speed = "speed" in tasks
     need_metrics = bool(set(tasks) & {"ppl", "parity"})
@@ -775,7 +842,12 @@ def run_tasks(args) -> dict:
         result["matched16_wt2_ppl"] = result["ppl"]["wt2"]["ppl16"]
         result["matched16_code_ppl"] = result["ppl"]["code"]["ppl16"]
     if "parity" in tasks:
-        hf_res = eval_ppl_hf(args.parity_hf, eval_dir, n_chunks=args.parity_chunks)
+        hf_res = eval_ppl_hf(
+            args.parity_hf,
+            eval_dir,
+            n_chunks=args.parity_chunks,
+            trust_remote_code=trust_remote_code,
+        )
         exl_res = eval_ppl(model, tok_hf, eval_dir, n_chunks=args.parity_chunks, device=args.device)
         deltas = {}
         for k in ("wt2", "code"):
@@ -804,6 +876,7 @@ def run_tasks(args) -> dict:
             max_num_tokens=args.max_num_tokens,
             use_cache=True,
         )
+        tokenizer.hf_tokenizer = tok_hf
         result["gdn_recurrent_dtype"] = "fp32_requested"
         gen = make_generator(model, tokenizer, cache)
         if "micro" in tasks:
@@ -864,6 +937,7 @@ def run_tasks(args) -> dict:
             prompt_tokens=args.speed_prompt_tokens,
             gen_tokens=args.speed_gen_tokens,
             ngram_modes=modes or None,
+            trust_remote_code=trust_remote_code,
         )
     result["total_sec"] = round(time.time() - t0, 1)
     return result
@@ -916,12 +990,17 @@ def main(argv: list[str] | None = None) -> int:
         help="optional comma list ram,disk for PLE n-gram placement speed comparison",
     )
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        default=False,
+        help="allow executing custom tokenizer/model code from model-dir (audit repo first)",
+    )
     args = ap.parse_args(argv)
     res = run_tasks(args)
     print(json.dumps(res, indent=1))
     if args.out:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_text(json.dumps(res, indent=1), encoding="utf-8")
+        atomic_write_text(args.out, json.dumps(res, indent=1))
     return 0
 
 

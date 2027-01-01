@@ -29,6 +29,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import calibrate, export_stock, fp32_state
+from .atomic_io import atomic_torch_save, atomic_write_text
 from .onq_trainer import (
     BalancedSampler,
     EXL3LinearModule,
@@ -631,7 +632,9 @@ def train_student_qwen4(
             (step + 1) in mid_steps or (eval_fn is not None and (step + 1) in eval_steps)
         ):
             path = os.path.join(work_dir, f"trained_params_step{step + 1}.pt")
-            torch.save({**snapshot_params(exl3_modules, norm_modules), "step": step + 1}, path)
+            atomic_torch_save(
+                {**snapshot_params(exl3_modules, norm_modules), "step": step + 1}, path
+            )
             saved_mid_steps.append(int(step + 1))
             log(f"saved mid-run checkpoint step {step + 1}: {path}")
         if work_dir and eval_fn is not None and (step + 1) in eval_steps:
@@ -665,12 +668,14 @@ def stock_probe_to_file(
     from exllamav3 import Config, Model
 
     ids = torch.load(ids_path, map_location="cpu", weights_only=True).long().contiguous()
+    old_stream = os.environ.get("EXL3_NGRAM_STREAM")
     os.environ["EXL3_NGRAM_STREAM"] = "0"
-    cfg = Config.from_directory(str(exl3_dir))
-    cfg.infer_params.ngram_stream_from_disk = False
-    model = Model.from_config(cfg)
-    model.load(device)
+    model = None
     try:
+        cfg = Config.from_directory(str(exl3_dir))
+        cfg.infer_params.ngram_stream_from_disk = False
+        model = Model.from_config(cfg)
+        model.load(device)
         with torch.inference_mode():
             out = model.forward(
                 ids.unsqueeze(0).to(device),
@@ -682,10 +687,15 @@ def stock_probe_to_file(
         if out.dim() == 3:
             out = out[0]
         logits = out.detach().float().cpu().contiguous()
-        torch.save({"ids": ids, "logits": logits, "shape": tuple(logits.shape)}, out_path)
+        atomic_torch_save({"ids": ids, "logits": logits, "shape": tuple(logits.shape)}, out_path)
         log(f"stock probe logits saved: shape={tuple(logits.shape)}")
     finally:
-        del model
+        if old_stream is None:
+            os.environ.pop("EXL3_NGRAM_STREAM", None)
+        else:
+            os.environ["EXL3_NGRAM_STREAM"] = old_stream
+        if model is not None:
+            del model
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -710,8 +720,15 @@ def parity_check_student_qwen4(
     probe_ids = probe_ids.long().cpu()
     stock_logits = stock_logits.float()
     T = int(probe_ids.numel())
-    if tuple(stock_logits.shape) != (T, 248320):
-        raise ValueError(f"stock probe logits shape {tuple(stock_logits.shape)} != ({T}, 248320)")
+    vocab_size = int(
+        getattr(lm_head.unit_layer, "out_features", 0)
+        or getattr(getattr(student, "config", None), "vocab_size", 0)
+        or stock_logits.shape[-1]
+    )
+    if tuple(stock_logits.shape) != (T, vocab_size):
+        raise ValueError(
+            f"stock probe logits shape {tuple(stock_logits.shape)} != ({T}, {vocab_size})"
+        )
     top_agree = 0
     positions = 0
     max_abs = 0.0
@@ -729,6 +746,12 @@ def parity_check_student_qwen4(
             y = y * lm_head.svh.to(y.dtype)
             yf = y.float()
             ref = stock_logits[a:b].to(device).float()
+            if not torch.isfinite(yf).all().item():
+                raise ValueError(f"student parity logits contain non-finite values at rows {a}:{b}")
+            if not torch.isfinite(ref).all().item():
+                raise ValueError(
+                    f"reference parity logits contain non-finite values at rows {a}:{b}"
+                )
             diff = (yf - ref).abs()
             max_abs = max(max_abs, float(diff.max().item()))
             abs_sum += float(diff.sum().item())
@@ -768,7 +791,7 @@ def parity_check_student_qwen4(
         ),
     }
     if work_dir:
-        Path(work_dir, "parity.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+        atomic_write_text(Path(work_dir, "parity.json"), json.dumps(res, indent=1))
     log(
         f"forward parity: top1={res['top1_agree']:.4f} max_abs={res['max_abs']:.4f} "
         f"mean_abs={res['mean_abs']:.5f} frac>1={res['frac_abs_gt_1']:.2e} "
@@ -803,7 +826,9 @@ def run_recovery_qwen4(args) -> dict:
     train_segs = slice_segments(train_payload)
     eval_segs = slice_segments(eval_payload)
     rollout_segs = []
-    if args.rollout_targets and os.path.exists(args.rollout_targets):
+    if args.rollout_targets:
+        if not os.path.exists(args.rollout_targets):
+            raise FileNotFoundError(f"rollout targets file not found: {args.rollout_targets}")
         rollout_segs = slice_segments(
             torch.load(args.rollout_targets, map_location="cpu", weights_only=True)
         )
@@ -902,7 +927,7 @@ def run_recovery_qwen4(args) -> dict:
                 f"  before {d}: mean={st['mean']:.5f} p99.9={st['p99_9']:.5f} "
                 f"max={st['max']:.4f} top1={st['top1']:.4f}"
             )
-        Path(args.work_dir, "before_eval.json").write_text(json.dumps(before, indent=1))
+        atomic_write_text(Path(args.work_dir, "before_eval.json"), json.dumps(before, indent=1))
 
     mid_steps = tuple(int(x) for x in str(args.mid_steps).split(",") if x.strip())
     eval_steps = tuple(int(x) for x in str(args.mid_eval_steps).split(",") if x.strip())
@@ -929,7 +954,7 @@ def run_recovery_qwen4(args) -> dict:
     log(f"training peak VRAM (allocated) {peak} GB")
 
     trained_params = snapshot_params(exl3_modules, norm_modules)
-    torch.save(trained_params, os.path.join(args.work_dir, "trained_params.pt"))
+    atomic_torch_save(trained_params, os.path.join(args.work_dir, "trained_params.pt"))
 
     after = None
     gate_res = {"passed": False}
@@ -1001,7 +1026,7 @@ def run_recovery_qwen4(args) -> dict:
             f"top1_delta={gate_res.get('top1_delta')} "
             f"all_domains_dropped={gate_res.get('checks', {}).get('all_domains_dropped')}"
         )
-        torch.save(
+        atomic_torch_save(
             {**selected_params, "alpha": sel["selected_alpha"]},
             os.path.join(args.work_dir, "trained_params_selected.pt"),
         )
@@ -1069,11 +1094,9 @@ def run_recovery_qwen4(args) -> dict:
         "sec": round(time.time() - t0, 1),
     }
     out_stats = os.path.join(args.work_dir, "onq_stats.json")
-    Path(out_stats).write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    atomic_write_text(out_stats, json.dumps(stats, indent=1))
     if exported and args.out_dir:
-        Path(args.out_dir, "onq_stats.json").write_text(
-            json.dumps(stats, indent=1), encoding="utf-8"
-        )
+        atomic_write_text(Path(args.out_dir, "onq_stats.json"), json.dumps(stats, indent=1))
     log(
         f"done in {time.time() - t0:.0f}s; exported={exported}; peak VRAM {peak} GB; stats {out_stats}"
     )
@@ -1136,8 +1159,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--gate-min-rel-drop",
         type=float,
-        default=float(rec_gate.get("min_rel_drop", 0.0)),
-        help="minimum relative pooled mean KLD drop required by strict_gate (default 0.0)",
+        default=float(rec_gate.get("gate_min_rel_drop", rec_gate.get("min_rel_drop", 0.0))),
+        help="minimum relative pooled mean KLD drop required by strict_gate",
     )
     ap.add_argument(
         "--freeze-routed-experts",

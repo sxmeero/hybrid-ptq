@@ -26,6 +26,8 @@ from pathlib import Path
 from .base import FamilyAdapter, ModelSpec, TensorInfo, register_adapter
 
 _LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
+_QWEN4_ARCH_RE = re.compile(r"\bQwen4(?:Moe|Exp|For)")
+_QWEN4_MT_RE = re.compile(r"^qwen4(?:_|$)")
 _EXPERT_RE = re.compile(
     r"^(?P<prefix>(?:model\.language_model|mtp)\.layers\.\d+\.mlp\.experts)"
     r"\.(?P<kind>gate_up_proj|down_proj)$"
@@ -227,11 +229,11 @@ class Qwen4MoeAdapter(FamilyAdapter):
 
     def detect(self, model_dir: Path, config: dict) -> bool:
         arch = " ".join(config.get("architectures", []) or [])
-        mt = str(config.get("model_type", ""))
-        if "qwen4" in mt.lower() or "Qwen4" in arch:
+        mt = str(config.get("model_type", "")).lower()
+        if _QWEN4_MT_RE.search(mt) or _QWEN4_ARCH_RE.search(arch):
             return True
         tc = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
-        if "qwen4" in str(tc.get("model_type", "")).lower():
+        if _QWEN4_MT_RE.search(str(tc.get("model_type", "")).lower()):
             return True
         return False
 
@@ -305,6 +307,16 @@ class Qwen4MoeAdapter(FamilyAdapter):
         return _QWEN4_DEFAULTS[key]
 
     def geometry_shapes(self, config: dict) -> dict[str, tuple[int, ...]]:
+        if not isinstance(config, dict) or not config:
+            raise ValueError(
+                "geometry_shapes requires a non-empty Qwen4 config.json; "
+                "use build_qwen4_35b_spec() for offline Qwen4-35B-A3B solves."
+            )
+        if not self.detect(Path("."), config):
+            raise ValueError(
+                "geometry_shapes rejected non-Qwen4 config "
+                f"(architectures={config.get('architectures')!r}, model_type={config.get('model_type')!r})."
+            )
         tc = self._text_cfg(config)
         g = {k: self._cfg(tc, k) for k in _QWEN4_DEFAULTS}
         n_layers = int(g["num_hidden_layers"])
@@ -614,14 +626,15 @@ class Qwen4MoeAdapter(FamilyAdapter):
 def build_qwen4_35b_spec() -> ModelSpec:
     """Verified Qwen/Qwen4-35B-A3B geometry spec for offline allocation tests."""
     adapter = Qwen4MoeAdapter()
-    shapes = adapter.geometry_shapes({})
+    cfg = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {"model_type": "qwen4_moe_text"},
+    }
+    shapes = adapter.geometry_shapes(cfg)
     return adapter.spec_from_shapes(
         shapes,
-        {
-            "architectures": ["Qwen4MoeForConditionalGeneration"],
-            "model_type": "qwen4_moe",
-            "text_config": {"model_type": "qwen4_moe_text"},
-        },
+        cfg,
         model_name="Qwen/Qwen4-35B-A3B",
     )
 

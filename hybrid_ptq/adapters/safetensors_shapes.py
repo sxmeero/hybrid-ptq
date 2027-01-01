@@ -2,21 +2,41 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 _EXL3_PARTS = (".trellis", ".suh", ".svh", ".mcg", ".mul1", ".scale")
 
 
 def read_safetensors_shapes(model_dir: str | Path) -> dict[str, tuple[int, ...]]:
-    """Return {tensor_name: shape} across all *.safetensors in model_dir.
+    """Return {tensor_name: shape} across safetensors shards in model_dir.
 
+    When ``model.safetensors.index.json`` is present, only the indexed shards are opened
+    (and every shard path is verified to remain inside ``model_dir`` to block traversal).
     Only reads headers (safe_open + get_slice), so 50+ GB checkpoints cost milliseconds.
     """
     from safetensors import safe_open
 
     model_dir = Path(model_dir)
+    root_resolved = model_dir.resolve()
+    index_path = model_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        idx_data = json.loads(index_path.read_text(encoding="utf-8"))
+        wmap = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
+        if not isinstance(wmap, dict) or not wmap:
+            raise ValueError(f"invalid or empty weight_map in {index_path}")
+        shard_names = sorted({str(v) for v in wmap.values()})
+        files: list[Path] = []
+        for sname in shard_names:
+            sp = (model_dir / sname).resolve()
+            if not sp.is_relative_to(root_resolved):
+                raise ValueError(f"safetensors index shard path escapes model_dir: {sname!r}")
+            if not sp.is_file():
+                raise FileNotFoundError(f"indexed safetensors shard missing: {sp}")
+            files.append(sp)
+    else:
+        files = sorted(model_dir.glob("*.safetensors"))
     out: dict[str, tuple[int, ...]] = {}
-    files = sorted(model_dir.glob("*.safetensors"))
     if not files:
         return out
     for f in files:
@@ -27,6 +47,10 @@ def read_safetensors_shapes(model_dir: str | Path) -> dict[str, tuple[int, ...]]
                     shape = tuple(sf.get_slice(k).get_shape())
                 except Exception:
                     shape = tuple(sf.get_tensor(k).shape)
+                if k in out and out[k] != shape:
+                    raise ValueError(
+                        f"conflicting shapes for duplicate tensor {k!r}: {out[k]} vs {shape}"
+                    )
                 out[k] = shape
     return out
 

@@ -176,6 +176,7 @@
     "alpha_fallback": [1.0, 0.75, 0.5],
     "gate": {
       "mean_must_drop": true,
+      "gate_min_rel_drop": 0.005,
       "p99_9_tol": 0.02,
       "top1_must_not_drop": true,
       "domain_regression_tol": 0.02,

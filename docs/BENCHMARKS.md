@@ -44,7 +44,7 @@ Every number in this document traces directly to the sanitized verification arti
 
 | Metric | Stage 1 (`P1`) | **`P1 + OnQ-Scale`** (`step80, α=0.75`) | Delta |
 | --- | --- | --- | --- |
-| Resident VRAM (`GB` / `GiB`) | 11.7977 / 10.9875 | **11.7977 / 10.9875** | `0 B` |
+| Resident VRAM (`GB` / `GiB`) | 11.7977 / 10.9874 | **11.7977 / 10.9874** | `0 B` |
 | WT2 PPL16 (↓) | 6.5079 | **6.4189** | **−1.37%** |
 | Code PPL16 (↓) | 2.3008 | **2.2953** | **−0.24%** |
 | `micro20` strict (↑) | 17/20 (`10/10` orig10) | **18/20** | **+1** |

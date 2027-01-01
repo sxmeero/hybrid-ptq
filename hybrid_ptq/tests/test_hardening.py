@@ -301,7 +301,7 @@ class TestSilentFailureGuards(unittest.TestCase):
 
             class FakeAutoTok:
                 @staticmethod
-                def from_pretrained(_dir):
+                def from_pretrained(_dir, **_kw):
                     return fake_tok
 
             class FakeAutoModel:

@@ -12,44 +12,26 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import os
 import shutil
 import tempfile
 import time
 from pathlib import Path
 
-import torch
-
 from . import calibrate
-from .export_stock import analyze_exl3
+from .export_stock import analyze_exl3, get_exllamav3_version
 
 EXPECTED_EXLLAMAV3 = "1.7.6"
 
 
 def check_exllamav3_api(expected: str = EXPECTED_EXLLAMAV3) -> dict:
     """Verify installed ExLlamaV3 version (incl. source checkouts) and conversion API compatibility."""
-    version = None
-    try:
-        from importlib.metadata import version as pkg_version
+    import torch
 
-        version = pkg_version("exllamav3")
-    except Exception:
-        try:
-            import exllamav3
-            from exllamav3 import version as vmod
-
-            version = getattr(vmod, "__version__", None) or getattr(exllamav3, "__version__", None)
-            if version is None:
-                # fallback: git describe on source checkout
-                import subprocess
-
-                src_dir = Path(exllamav3.__file__).resolve().parents[1]
-                version = subprocess.check_output(
-                    ["git", "-C", str(src_dir), "describe", "--tags", "--always"],
-                    text=True,
-                ).strip()
-        except Exception as e:
-            raise RuntimeError(f"exllamav3 not importable: {e}") from e
+    version = get_exllamav3_version()
+    if version is None:
+        raise RuntimeError("exllamav3 not importable")
     git_describe = None
     try:
         import subprocess
@@ -104,6 +86,7 @@ def check_exllamav3_api(expected: str = EXPECTED_EXLLAMAV3) -> dict:
 
 def make_probe_dir(dir_: str) -> str:
     """Probe dir containing a tiny 'hin' file so convert_model selects precomputed-Hessian mode."""
+    import torch
     from safetensors.torch import save_file
 
     probe_dir = os.path.join(dir_, "probe")
@@ -115,16 +98,32 @@ def make_probe_dir(dir_: str) -> str:
 
 
 def validate_invariants(
-    head_bits: float, embed_bits: float, mtp_bits: float, codebook: str
+    head_bits: float,
+    embed_bits: float,
+    mtp_bits: float,
+    codebook: str,
+    bits: float | None = None,
+    vision_bits: float | None = None,
 ) -> None:
     if codebook != "mul1":
         raise ValueError(f"only stock mul1 codebook allowed, got {codebook!r}")
-    if float(head_bits) < 6.0 - 1e-9:
+    hb = float(head_bits)
+    eb = float(embed_bits)
+    mb = float(mtp_bits)
+    if not math.isfinite(hb) or hb < 6.0 - 1e-9:
         raise ValueError(f"lm_head floor violated: -hb {head_bits} < 6")
-    if float(embed_bits) != 16.0:
+    if not math.isfinite(eb) or abs(eb - 16.0) > 1e-9:
         raise ValueError(f"embed must be host BF16 (-eb 16), got {embed_bits}")
-    if float(mtp_bits) < 5.0 - 1e-9:
+    if not math.isfinite(mb) or mb < 5.0 - 1e-9:
         raise ValueError(f"MTP floor violated: -mb {mtp_bits} < 5")
+    if bits is not None:
+        bf = float(bits)
+        if not math.isfinite(bf) or bf <= 0.0:
+            raise ValueError(f"invalid trunk bits: {bits}")
+    if vision_bits is not None:
+        vb = float(vision_bits)
+        if not math.isfinite(vb) or vb <= 0.0:
+            raise ValueError(f"invalid vision bits: {vision_bits}")
 
 
 def build_convert_argv(
@@ -141,7 +140,9 @@ def build_convert_argv(
     device: int = 0,
     extra: list[str] | None = None,
 ) -> list[str]:
-    validate_invariants(head_bits, embed_bits, mtp_bits, codebook)
+    validate_invariants(
+        head_bits, embed_bits, mtp_bits, codebook, bits=bits, vision_bits=vision_bits
+    )
     argv = [
         "-i",
         str(hf_dir),
@@ -190,9 +191,16 @@ def streamed_convert(
     resident_cap_gb: float | None = None,
 ) -> dict:
     """Run ExLlamaV3 convert_model with 1-file FIFO streaming challenge Hessians."""
+    import torch
     from exllamav3.conversion import convert_model as cm
 
-    validate_invariants(head_bits, embed_bits, mtp_bits, codebook)
+    validate_invariants(
+        head_bits, embed_bits, mtp_bits, codebook, bits=bits, vision_bits=vision_bits
+    )
+    if resident_cap_gb is not None and (
+        not math.isfinite(float(resident_cap_gb)) or float(resident_cap_gb) <= 0.0
+    ):
+        raise ValueError(f"invalid resident_cap_gb: {resident_cap_gb}")
     os.makedirs(work_dir, exist_ok=True)
     if stream_tmp is None:
         stream_tmp = os.path.join(tempfile.gettempdir(), "hess_stream")
