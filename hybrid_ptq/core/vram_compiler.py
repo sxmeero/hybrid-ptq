@@ -372,6 +372,18 @@ def _group_frontier(tensors: list[TensorSpec], options):
 
 
 def _expand_layer_choices(groups, compact) -> dict[str, float]:
+    if isinstance(compact, tuple) and compact and compact[0] == "__convex__":
+        _tag, init_bits, segments, target_si = compact
+        bits_vec = list(init_bits)
+        for si in range(int(target_si) + 1):
+            _slope, gi, _db, _dc, next_bits = segments[si]
+            bits_vec[gi] = next_bits
+        out: dict[str, float] = {}
+        for (tensors, _opts), b in zip(groups, bits_vec, strict=False):
+            bf = float(b)
+            for t in tensors:
+                out[t.name] = bf
+        return out
     out: dict[str, float] = {}
     for (tensors, _opts), gch in zip(groups, compact, strict=False):
         idx = 0
@@ -390,7 +402,6 @@ def _layer_frontier_fast(groups, bucket: int):
     upgrade segments by marginal cost-drop per byte traces the exact lower convex hull of the
     layer's additive (bytes, cost) frontier in O(M log M) time instead of O(G^3).
     """
-    n_groups = len(groups)
     cur_bits: list[float] = []
     cur_b = 0
     cur_x = 0.0
@@ -431,25 +442,15 @@ def _layer_frontier_fast(groups, bucket: int):
         if prev is None or cur_x < prev[0] - 1e-18:
             seen[fb] = (cur_x, si)
 
-    # Keep strictly decreasing cost across increasing fb, then replay once to snapshot survivors.
-    survivors: list[tuple[int, float, int]] = []
+    # Keep strictly decreasing cost across increasing fb; expand only the winning choice in DP.
+    init_bits = tuple(cur_bits)
+    fr: list[tuple[int, float, tuple]] = []
     best = float("inf")
     for fb in sorted(seen):
         xl, si = seen[fb]
         if xl < best - 1e-15:
-            survivors.append((fb, xl, si))
+            fr.append((fb, xl, ("__convex__", init_bits, segments, si)))
             best = xl
-
-    group_counts = [len(groups[gi][0]) for gi in range(n_groups)]
-    fr: list[tuple[int, float, tuple]] = []
-    seg_pos = 0
-    for fb, xl, target_si in survivors:
-        while seg_pos <= target_si:
-            _slope, gi, _db, _dc, next_bits = segments[seg_pos]
-            cur_bits[gi] = next_bits
-            seg_pos += 1
-        compact = tuple(((cur_bits[gi], group_counts[gi]),) for gi in range(n_groups))
-        fr.append((fb, xl, compact))
     return fr, groups
 
 
