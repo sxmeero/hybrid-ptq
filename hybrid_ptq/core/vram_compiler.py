@@ -418,28 +418,38 @@ def _layer_frontier_fast(groups, bucket: int):
     # Most negative slope (largest cost drop per byte) first.
     segments.sort(key=lambda s: s[0])
 
-    # Snapshot the best (min-cost) choice vector per bucket unit fb.
-    seen: dict[int, tuple[float, list[float]]] = {}
+    # Record only the segment index si for the best (min-cost) point per bucket unit fb.
+    seen: dict[int, tuple[float, int]] = {}
     fb0 = max(1, (cur_b + bucket - 1) // bucket)
-    seen[fb0] = (cur_x, list(cur_bits))
+    seen[fb0] = (cur_x, -1)
 
-    for _slope, gi, db, dc, next_bits in segments:
+    for si, (_slope, _gi, db, dc, _next_bits) in enumerate(segments):
         cur_b += db
         cur_x += dc
-        cur_bits[gi] = next_bits
         fb = max(1, (cur_b + bucket - 1) // bucket)
         prev = seen.get(fb)
         if prev is None or cur_x < prev[0] - 1e-18:
-            seen[fb] = (cur_x, list(cur_bits))
+            seen[fb] = (cur_x, si)
 
-    fr: list[tuple[int, float, tuple]] = []
+    # Keep strictly decreasing cost across increasing fb, then replay once to snapshot survivors.
+    survivors: list[tuple[int, float, int]] = []
     best = float("inf")
     for fb in sorted(seen):
-        xl, bits_vec = seen[fb]
+        xl, si = seen[fb]
         if xl < best - 1e-15:
-            compact = tuple(((float(bits_vec[gi]), len(groups[gi][0])),) for gi in range(n_groups))
-            fr.append((fb, xl, compact))
+            survivors.append((fb, xl, si))
             best = xl
+
+    group_counts = [len(groups[gi][0]) for gi in range(n_groups)]
+    fr: list[tuple[int, float, tuple]] = []
+    seg_pos = 0
+    for fb, xl, target_si in survivors:
+        while seg_pos <= target_si:
+            _slope, gi, _db, _dc, next_bits = segments[seg_pos]
+            cur_bits[gi] = next_bits
+            seg_pos += 1
+        compact = tuple(((cur_bits[gi], group_counts[gi]),) for gi in range(n_groups))
+        fr.append((fb, xl, compact))
     return fr, groups
 
 
