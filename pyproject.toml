@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hybrid-ptq"
-version = "1.0.0"
+version = "1.0.1"
 description = "Single-GPU stock-EXL3 quantization with VRAM-aware DP bit allocation, family priors, and OnQ-Scale recovery"
 readme = "README.md"
 license = "MIT"

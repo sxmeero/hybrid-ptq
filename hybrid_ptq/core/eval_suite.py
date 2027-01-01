@@ -273,9 +273,14 @@ def eval_ppl(
                 nll_old8 += vo
                 co8 += co
             del logits
+        if c16 == 0:
+            raise ValueError(
+                f"eval_ppl scored 0 tokens for {name} "
+                f"(ids={ids.numel()}, chunk_len={chunk_len}, first={first}, n_chunks={n_chunks})"
+            )
         out[name] = {
-            "ppl8": round(math.exp(nll8 / max(c8, 1)), 4),
-            "ppl16": round(math.exp(nll16 / max(c16, 1)), 4),
+            "ppl8": round(math.exp(nll8 / c8), 4),
+            "ppl16": round(math.exp(nll16 / c16), 4),
             "nll16": round(nll16, 4),
             "tokens16": c16,
             "ppl16_old511": round(math.exp(nll_old16 / max(co16, 1)), 4),
@@ -302,6 +307,8 @@ def eval_ppl_hf(
         cnt = 0
         for ci in range(n_chunks):
             s = ci * chunk_len
+            if s + chunk_len > ids.numel():
+                break
             chunk = ids[s : s + chunk_len].unsqueeze(0).cuda()
             logits = model(input_ids=chunk, use_cache=False).logits[0]
             v, c = chunk_nll_from_logits(
@@ -310,8 +317,13 @@ def eval_ppl_hf(
             nll += v
             cnt += c
             del logits
+        if cnt == 0:
+            raise ValueError(
+                f"eval_ppl_hf scored 0 tokens for {name} "
+                f"(ids={ids.numel()}, chunk_len={chunk_len}, first={first}, n_chunks={n_chunks})"
+            )
         out[name] = {
-            "ppl": round(math.exp(nll / max(cnt, 1)), 4),
+            "ppl": round(math.exp(nll / cnt), 4),
             "nll": round(nll, 4),
             "tokens": cnt,
         }

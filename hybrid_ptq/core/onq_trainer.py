@@ -1088,6 +1088,7 @@ def train_student_27b(
     history = []
     mid_evals = {}
     saved_mid_steps: list[int] = []
+    skipped_nonfinite_steps = 0
     mid_steps = set(int(x) for x in mid_steps)
     eval_steps = set(int(x) for x in eval_steps)
     if torch.cuda.is_available():
@@ -1131,16 +1132,24 @@ def train_student_27b(
             step_kl += metrics["kl_mean"]
             step_cnt += metrics["count"]
             del hidden, loss
-        gn = torch.nn.utils.clip_grad_norm_(
-            [p for p in student.parameters() if p.requires_grad], cfg.grad_clip
-        )
-        opt.step()
+        mean_step_loss = step_loss / cfg.grad_accum
+        trainable = [p for p in student.parameters() if p.requires_grad]
+        gn_val, stepped = guarded_optimizer_step(opt, trainable, cfg.grad_clip, mean_step_loss)
+        if not stepped:
+            skipped_nonfinite_steps += 1
+            log(
+                f"warning: step {step + 1} non-finite loss/grad "
+                f"(loss={mean_step_loss}, grad_norm={gn_val}); skipping opt.step() "
+                f"(skipped_nonfinite_steps={skipped_nonfinite_steps})"
+            )
         rec = {
             "step": step + 1,
-            "loss": step_loss / cfg.grad_accum,
+            "loss": mean_step_loss,
             "kl": step_kl / cfg.grad_accum,
             "count": step_cnt,
-            "grad_norm": float(gn.item() if torch.is_tensor(gn) else gn),
+            "grad_norm": gn_val,
+            "skipped_nonfinite": not stepped,
+            "skipped_nonfinite_steps": skipped_nonfinite_steps,
             "lr_svh": opt.param_groups[0]["lr"],
             "vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2)
             if torch.cuda.is_available()
@@ -1179,6 +1188,28 @@ def train_student_27b(
     return history, mid_evals, saved_mid_steps
 
 
+def guarded_optimizer_step(
+    opt: torch.optim.Optimizer,
+    params: list[torch.nn.Parameter],
+    grad_clip: float,
+    loss_value: float,
+) -> tuple[float, bool]:
+    """Clip grads and call opt.step() only when loss, grad_norm, and all grads are finite.
+
+    Returns ``(grad_norm, stepped)``. On any non-finite value, clears grads and skips ``opt.step()``.
+    """
+    gn = torch.nn.utils.clip_grad_norm_(params, grad_clip)
+    gn_val = float(gn.item() if torch.is_tensor(gn) else gn)
+    loss_ok = math.isfinite(float(loss_value))
+    gn_ok = math.isfinite(gn_val)
+    grads_ok = all(torch.isfinite(p.grad).all().item() for p in params if p.grad is not None)
+    if not (loss_ok and gn_ok and grads_ok):
+        opt.zero_grad(set_to_none=True)
+        return gn_val, False
+    opt.step()
+    return gn_val, True
+
+
 # ---------------------------------------------------------------------------------------------
 # High-level recovery + gate + export
 # ---------------------------------------------------------------------------------------------
@@ -1193,14 +1224,14 @@ def run_recovery(args) -> dict:
         # directory, and the cleanup path must never delete a pre-existing user directory.
         raise FileExistsError(f"export out_dir already exists: {args.out_dir}")
     calibrate.set_deterministic(args.seed)
-    train_payload = torch.load(args.calib_train, map_location="cpu", weights_only=False)
-    eval_payload = torch.load(args.calib_eval, map_location="cpu", weights_only=False)
+    train_payload = torch.load(args.calib_train, map_location="cpu", weights_only=True)
+    eval_payload = torch.load(args.calib_eval, map_location="cpu", weights_only=True)
     train_segs = slice_segments(train_payload)
     eval_segs = slice_segments(eval_payload)
     rollout_segs = []
     if args.rollout_targets and os.path.exists(args.rollout_targets):
         rollout_segs = slice_segments(
-            torch.load(args.rollout_targets, map_location="cpu", weights_only=False)
+            torch.load(args.rollout_targets, map_location="cpu", weights_only=True)
         )
         train_segs = train_segs + rollout_segs
     else:
@@ -1298,6 +1329,7 @@ def run_recovery(args) -> dict:
             "domain_regression_tol": args.domain_regression_tol,
             "require_all_domains_drop": args.require_all_domains_drop,
             "require_top1_nonregress": args.require_top1_nonregress,
+            "min_rel_drop": float(getattr(args, "gate_min_rel_drop", 0.0)),
         }
         if args.no_alpha_fallback:
             alphas = (1.0,)
@@ -1311,7 +1343,7 @@ def run_recovery(args) -> dict:
                 continue
             ckpt_path = os.path.join(args.work_dir, f"trained_params_step{s}.pt")
             if os.path.exists(ckpt_path):
-                p_mid = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                p_mid = torch.load(ckpt_path, map_location="cpu", weights_only=True)
                 p_mid.pop("step", None)
                 candidate_sets.append((f"step{s}", p_mid))
         sel = None
@@ -1411,6 +1443,7 @@ def run_recovery(args) -> dict:
         "exported": exported,
         "rejected": not exported,
         "history": history,
+        "skipped_nonfinite_steps": sum(1 for r in history if r.get("skipped_nonfinite")),
         "peak_vram_alloc_gb": peak,
         "train_tokens": int(sum(len(s["input_ids"]) for s in train_segs)),
         "train_masked_tokens": int(sum(int(s["gen_mask"].sum()) for s in train_segs)),
@@ -1486,6 +1519,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--no-require-top1-nonregress", dest="require_top1_nonregress", action="store_false"
+    )
+    ap.add_argument(
+        "--gate-min-rel-drop",
+        type=float,
+        default=float(rec_gate.get("min_rel_drop", 0.0)),
+        help="minimum relative pooled mean KLD drop required by strict_gate (default 0.0)",
     )
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--no-eval", dest="eval", action="store_false", default=True)

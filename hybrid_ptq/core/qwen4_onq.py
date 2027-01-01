@@ -39,6 +39,7 @@ from .onq_trainer import (
     chunked_lm_head_dynamic_kl,
     cosine_lr,
     evaluate_domains,
+    guarded_optimizer_step,
     make_eval_sets,
     make_optimizer,
     slice_segments,
@@ -559,6 +560,7 @@ def train_student_qwen4(
     saved_mid_steps: list[int] = []
     mid_steps = set(int(x) for x in mid_steps)
     eval_steps = set(int(x) for x in eval_steps)
+    skipped_nonfinite_steps = 0
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
@@ -600,16 +602,24 @@ def train_student_qwen4(
             step_kl += metrics["kl_mean"]
             step_cnt += metrics["count"]
             del hidden, loss
-        gn = torch.nn.utils.clip_grad_norm_(
-            [p for p in student.parameters() if p.requires_grad], cfg.grad_clip
-        )
-        opt.step()
+        mean_step_loss = step_loss / cfg.grad_accum
+        trainable = [p for p in student.parameters() if p.requires_grad]
+        gn_val, stepped = guarded_optimizer_step(opt, trainable, cfg.grad_clip, mean_step_loss)
+        if not stepped:
+            skipped_nonfinite_steps += 1
+            log(
+                f"warning: step {step + 1} non-finite loss/grad "
+                f"(loss={mean_step_loss}, grad_norm={gn_val}); skipping opt.step() "
+                f"(skipped_nonfinite_steps={skipped_nonfinite_steps})"
+            )
         rec = {
             "step": step + 1,
-            "loss": step_loss / cfg.grad_accum,
+            "loss": mean_step_loss,
             "kl": step_kl / cfg.grad_accum,
             "count": step_cnt,
-            "grad_norm": float(gn.item() if torch.is_tensor(gn) else gn),
+            "grad_norm": gn_val,
+            "skipped_nonfinite": not stepped,
+            "skipped_nonfinite_steps": skipped_nonfinite_steps,
             "lr_svh": opt.param_groups[0]["lr"],
             "vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2)
             if torch.cuda.is_available()
@@ -654,7 +664,7 @@ def stock_probe_to_file(
     """Run stock ExLlamaV3 on Stage-1 EXL3 and save logits for OnQ forward parity."""
     from exllamav3 import Config, Model
 
-    ids = torch.load(ids_path, map_location="cpu", weights_only=False).long().contiguous()
+    ids = torch.load(ids_path, map_location="cpu", weights_only=True).long().contiguous()
     os.environ["EXL3_NGRAM_STREAM"] = "0"
     cfg = Config.from_directory(str(exl3_dir))
     cfg.infer_params.ngram_stream_from_disk = False
@@ -788,14 +798,14 @@ def run_recovery_qwen4(args) -> dict:
     if args.export and args.out_dir and os.path.exists(args.out_dir):
         raise FileExistsError(f"export out_dir already exists: {args.out_dir}")
     calibrate.set_deterministic(args.seed)
-    train_payload = torch.load(args.calib_train, map_location="cpu", weights_only=False)
-    eval_payload = torch.load(args.calib_eval, map_location="cpu", weights_only=False)
+    train_payload = torch.load(args.calib_train, map_location="cpu", weights_only=True)
+    eval_payload = torch.load(args.calib_eval, map_location="cpu", weights_only=True)
     train_segs = slice_segments(train_payload)
     eval_segs = slice_segments(eval_payload)
     rollout_segs = []
     if args.rollout_targets and os.path.exists(args.rollout_targets):
         rollout_segs = slice_segments(
-            torch.load(args.rollout_targets, map_location="cpu", weights_only=False)
+            torch.load(args.rollout_targets, map_location="cpu", weights_only=True)
         )
         train_segs = train_segs + rollout_segs
     log(
@@ -848,7 +858,7 @@ def run_recovery_qwen4(args) -> dict:
             "cuda:0",
         ]
     )
-    stock_probe = torch.load(stock_logits_path, map_location="cpu", weights_only=False)
+    stock_probe = torch.load(stock_logits_path, map_location="cpu", weights_only=True)
     stock_logits = stock_probe["logits"]
     del stock_probe
 
@@ -941,6 +951,7 @@ def run_recovery_qwen4(args) -> dict:
             "domain_regression_tol": args.domain_regression_tol,
             "require_all_domains_drop": args.require_all_domains_drop,
             "require_top1_nonregress": args.require_top1_nonregress,
+            "min_rel_drop": float(getattr(args, "gate_min_rel_drop", 0.0)),
         }
         alphas = (1.0,) if args.no_alpha_fallback else tuple(args.alpha_fallback)
         candidate_sets = [(f"step{args.steps}", trained_params)]
@@ -949,7 +960,7 @@ def run_recovery_qwen4(args) -> dict:
                 continue
             ckpt_path = os.path.join(args.work_dir, f"trained_params_step{s}.pt")
             if os.path.exists(ckpt_path):
-                p_mid = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                p_mid = torch.load(ckpt_path, map_location="cpu", weights_only=True)
                 p_mid.pop("step", None)
                 candidate_sets.append((f"step{s}", p_mid))
         sel = None
@@ -1045,6 +1056,7 @@ def run_recovery_qwen4(args) -> dict:
         "exported": exported,
         "rejected": not exported,
         "history": history,
+        "skipped_nonfinite_steps": sum(1 for r in history if r.get("skipped_nonfinite")),
         "peak_vram_alloc_gb": peak,
         "train_tokens": int(sum(len(s["input_ids"]) for s in train_segs)),
         "train_masked_tokens": int(sum(int(s["gen_mask"].sum()) for s in train_segs)),
@@ -1120,6 +1132,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--no-require-top1-nonregress", dest="require_top1_nonregress", action="store_false"
+    )
+    ap.add_argument(
+        "--gate-min-rel-drop",
+        type=float,
+        default=float(rec_gate.get("min_rel_drop", 0.0)),
+        help="minimum relative pooled mean KLD drop required by strict_gate (default 0.0)",
     )
     ap.add_argument(
         "--freeze-routed-experts",

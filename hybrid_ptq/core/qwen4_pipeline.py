@@ -473,7 +473,7 @@ class Qwen4CleanHessianLoader:
         self._loaded_file = fname
         self._loaded_qmaps = {}
         self._hd_cache = {}
-        payload = torch.load(str(self.store_dir / fname), map_location="cpu", weights_only=False)
+        payload = torch.load(str(self.store_dir / fname), map_location="cpu", weights_only=True)
         self._loaded_qmaps = payload["qmaps"]
         self.stats["file_loads"] += 1
         # Free previous module Hessians promptly.

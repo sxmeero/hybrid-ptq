@@ -84,6 +84,8 @@ def analyze_exl3(model_dir: str | Path) -> dict:
     """Exact EXL3 safetensors accounting (text file, resident VRAM excl host embed, BPW)."""
     model_dir = str(model_dir)
     files = sorted(glob.glob(os.path.join(model_dir, "*.safetensors")))
+    if not files:
+        raise FileNotFoundError(f"no .safetensors files found in {model_dir}")
     by_group = {
         k: {"bytes": 0, "params": 0}
         for k in ("text_trunk", "embed", "lm_head", "mtp", "vision", "ngram_sidecar")
@@ -184,54 +186,82 @@ def export_patched_model(
     if os.path.exists(out_dir):
         raise FileExistsError(f"export out_dir exists: {out_dir}")
     os.makedirs(out_dir)
+    expected_keys = set()
+    for key, mod in exl3_modules.items():
+        expected_keys.add(key + ".svh")
+        if hasattr(mod, "suh_mult"):
+            expected_keys.add(key + ".suh")
+    expected_keys.update(norm_modules.keys())
     target_keys = set()
     for key in exl3_modules:
         target_keys.add(key + ".svh")
         target_keys.add(key + ".suh")
     target_keys.update(norm_modules.keys())
     patched = 0
-    for name in sorted(os.listdir(src_dir)):
-        s = os.path.join(src_dir, name)
-        dpath = os.path.join(out_dir, name)
-        if os.path.isdir(s):
-            shutil.copytree(s, dpath)
-            continue
-        if not name.endswith(".safetensors"):
-            shutil.copy2(s, dpath)
-            continue
-        with safe_open(s, framework="pt", device="cpu") as sf:
-            keys = set(sf.keys())
-        if not (keys & target_keys):
-            try:
-                os.link(s, dpath)
-            except OSError:
+    matched_keys: set[str] = set()
+    try:
+        for name in sorted(os.listdir(src_dir)):
+            s = os.path.join(src_dir, name)
+            dpath = os.path.join(out_dir, name)
+            if os.path.isdir(s):
+                shutil.copytree(s, dpath)
+                continue
+            if not name.endswith(".safetensors"):
                 shutil.copy2(s, dpath)
-            continue
-        shutil.copy2(s, dpath)
-        d = load_file(dpath)
-        changed = False
-        for key, mod in exl3_modules.items():
-            sk = key + ".svh"
-            if sk in d:
-                orig_dtype = d[sk].dtype
-                d[sk] = mod.svh.detach().float().to(orig_dtype).cpu().contiguous()
-                changed = True
-                patched += 1
-            suk = key + ".suh"
-            if suk in d and hasattr(mod, "suh_mult"):
-                orig_dtype = d[suk].dtype
-                d[suk] = fold_suh(d[suk], mod.suh_mult)
-                changed = True
-                patched += 1
-        for key, mod in norm_modules.items():
-            if key in d:
-                orig_dtype = d[key].dtype
-                d[key] = mod.weight.detach().float().to(orig_dtype).cpu().contiguous()
-                changed = True
-                patched += 1
-        if changed:
-            save_file(d, dpath)
-        del d
+                continue
+            with safe_open(s, framework="pt", device="cpu") as sf:
+                keys = set(sf.keys())
+            if not (keys & target_keys):
+                try:
+                    os.link(s, dpath)
+                except OSError:
+                    shutil.copy2(s, dpath)
+                continue
+            shutil.copy2(s, dpath)
+            d = load_file(dpath)
+            changed = False
+            for key, mod in exl3_modules.items():
+                sk = key + ".svh"
+                if sk in d:
+                    orig_dtype = d[sk].dtype
+                    val = mod.svh.detach().float().to(orig_dtype).cpu().contiguous()
+                    if not torch.isfinite(val.float()).all().item():
+                        raise ValueError(f"non-finite patched tensor before export: {sk}")
+                    d[sk] = val
+                    changed = True
+                    patched += 1
+                    matched_keys.add(sk)
+                suk = key + ".suh"
+                if suk in d and hasattr(mod, "suh_mult"):
+                    val = fold_suh(d[suk], mod.suh_mult)
+                    if not torch.isfinite(val.float()).all().item():
+                        raise ValueError(f"non-finite patched tensor before export: {suk}")
+                    d[suk] = val
+                    changed = True
+                    patched += 1
+                    matched_keys.add(suk)
+            for key, mod in norm_modules.items():
+                if key in d:
+                    orig_dtype = d[key].dtype
+                    val = mod.weight.detach().float().to(orig_dtype).cpu().contiguous()
+                    if not torch.isfinite(val.float()).all().item():
+                        raise ValueError(f"non-finite patched tensor before export: {key}")
+                    d[key] = val
+                    changed = True
+                    patched += 1
+                    matched_keys.add(key)
+            if changed:
+                save_file(d, dpath)
+            del d
+        missing = sorted(expected_keys - matched_keys)
+        if (exl3_modules or norm_modules) and (patched == 0 or missing):
+            raise ValueError(
+                f"export_patched_model matched {patched} tensors; "
+                f"{len(missing)} expected key(s) missing from {src_dir}: {missing[:5]}"
+            )
+    except Exception:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
     return patched
 
 

@@ -13,9 +13,10 @@ def strict_gate(
     domain_regression_tol: float = 0.0,
     require_all_domains_drop: bool = True,
     require_top1_nonregress: bool = True,
+    min_rel_drop: float = 0.0,
 ) -> dict:
     """Accept only if:
-    * pooled mean KLD drops;
+    * pooled mean KLD drops (and meets ``min_rel_drop`` when > 0);
     * pooled p99.9 does not regress more than +p99_9_tol (default +2%);
     * pooled top1 does not regress;
     * every domain mean KLD does not regress (drop by default, or within tolerance);
@@ -27,7 +28,13 @@ def strict_gate(
     a_p999 = float(after["pooled"]["p99_9"])
     b_max = float(before["pooled"].get("max", 0.0))
     a_max = float(after["pooled"].get("max", 0.0))
-    mean_ok = bool(math.isfinite(a_mean) and a_mean < b_mean)
+    mean_rel_drop = (b_mean - a_mean) / max(b_mean, 1e-12)
+    min_rel_drop_f = float(min_rel_drop)
+    mean_ok = bool(
+        math.isfinite(a_mean)
+        and a_mean < b_mean
+        and (min_rel_drop_f <= 0.0 or mean_rel_drop >= min_rel_drop_f)
+    )
     p999_ok = bool(math.isfinite(a_p999) and a_p999 <= b_p999 * (1.0 + p99_9_tol) + 1e-12)
     max_ok = bool(math.isfinite(a_max) and a_max <= max(b_max * 1.5, b_max + 1.0))
 
@@ -64,7 +71,8 @@ def strict_gate(
         "passed": passed,
         "mean_before": b_mean,
         "mean_after": a_mean,
-        "mean_rel_drop": (b_mean - a_mean) / max(b_mean, 1e-12),
+        "mean_rel_drop": mean_rel_drop,
+        "min_rel_drop": min_rel_drop_f,
         "p99_9_before": b_p999,
         "p99_9_after": a_p999,
         "p99_9_rel_change": (a_p999 - b_p999) / max(b_p999, 1e-12),

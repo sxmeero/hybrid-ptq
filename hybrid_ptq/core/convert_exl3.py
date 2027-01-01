@@ -197,30 +197,32 @@ def streamed_convert(
     if stream_tmp is None:
         stream_tmp = os.path.join(tempfile.gettempdir(), "hess_stream")
     os.makedirs(os.path.dirname(os.path.abspath(out_dir)), exist_ok=True)
-    tmp_dir = os.path.abspath(os.path.expanduser(stream_tmp))
-    os.makedirs(tmp_dir, exist_ok=True)
-    argv = build_convert_argv(
-        hf_dir,
-        work_dir,
-        out_dir,
-        bits,
-        recipe,
-        head_bits,
-        mtp_bits,
-        embed_bits,
-        codebook,
-        vision_bits,
-        device,
-        extra,
-    )
-    args = cm.parser.parse_args(argv)
-    args.hessians = make_probe_dir(tmp_dir)
-    loader = calibrate.StreamingHessianLoader(stream_repo, stream_prefix, tmp_dir)
+    base_dir = os.path.abspath(os.path.expanduser(stream_tmp))
+    os.makedirs(base_dir, exist_ok=True)
+    run_tmp = tempfile.mkdtemp(prefix="hybrid_ptq_stream_", dir=base_dir)
     orig_get_h = cm.get_H_data
-    cm.get_H_data = loader.get_H_data
     t0 = time.time()
+    prev_grad = torch.is_grad_enabled()
     torch.set_grad_enabled(False)
     try:
+        argv = build_convert_argv(
+            hf_dir,
+            work_dir,
+            out_dir,
+            bits,
+            recipe,
+            head_bits,
+            mtp_bits,
+            embed_bits,
+            codebook,
+            vision_bits,
+            device,
+            extra,
+        )
+        args = cm.parser.parse_args(argv)
+        args.hessians = make_probe_dir(run_tmp)
+        loader = calibrate.StreamingHessianLoader(stream_repo, stream_prefix, run_tmp)
+        cm.get_H_data = loader.get_H_data
         in_args, job_state, ok, err = cm.prepare(args)
         if not ok:
             raise RuntimeError(f"convert_model.prepare failed: {err}")
@@ -234,9 +236,10 @@ def streamed_convert(
                 "stream-hess",
             )
     finally:
+        torch.set_grad_enabled(prev_grad)
         cm.get_H_data = orig_get_h
-        if os.path.isdir(tmp_dir):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if os.path.isdir(run_tmp):
+            shutil.rmtree(run_tmp, ignore_errors=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

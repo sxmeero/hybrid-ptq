@@ -133,3 +133,22 @@ jobs:
               assert pred <= cap + 1e-4, f"Qwen4 35B overshoot: {pred} > {cap}"
               print(f"Qwen4-35B-A3B cap={cap:.2f} GB -> pred={pred:.4f} GB (ok)")
           PY
+      - name: Verify non-editable wheel install and packaged priors
+        run: |
+          python -m venv /tmp/wheel-check-venv
+          /tmp/wheel-check-venv/bin/pip install --upgrade pip
+          /tmp/wheel-check-venv/bin/pip install .
+          cd /tmp
+          /tmp/wheel-check-venv/bin/hybrid-ptq compile --geometry-27b --resident-budget-gb 8.44 \
+            --out-recipe /tmp/wheel_recipe.yaml --out-json /tmp/wheel_alloc.json
+          /tmp/wheel-check-venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+
+          import hybrid_ptq
+
+          assert hybrid_ptq.__version__ == "1.0.1", hybrid_ptq.__version__
+          alloc = json.loads(Path("/tmp/wheel_alloc.json").read_text(encoding="utf-8"))
+          assert alloc["predicted_resident_gb"] <= 8.44 + 1e-4, alloc["predicted_resident_gb"]
+          print("Non-editable wheel install verified:", hybrid_ptq.__file__, alloc["predicted_resident_gb"])
+          PY

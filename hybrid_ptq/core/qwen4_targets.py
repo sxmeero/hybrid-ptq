@@ -69,7 +69,7 @@ def build_targets(
     device: int = 0,
 ) -> dict:
     t0 = time.time()
-    payload = torch.load(in_pt, map_location="cpu", weights_only=False)
+    payload = torch.load(in_pt, map_location="cpu", weights_only=True)
     sel = select_segments(payload, max_tokens=max_tokens, max_segments=max_segments)
     if not sel:
         raise RuntimeError(f"no segments selected from {in_pt}")
