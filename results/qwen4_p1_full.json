@@ -1,0 +1,806 @@
+{
+ "label": "Qwen4 35B-A3B 2.5 P1",
+ "model_dir": "<work>/models/exl3_qwen4_35b_a3b_2.5_p1",
+ "tasks": [
+  "cap50",
+  "kldheld",
+  "micro",
+  "ppl",
+  "speed"
+ ],
+ "runtime": {
+  "gdn_recurrent_dtype": "fp32",
+  "attention_kv_quant": [
+   4,
+   8
+  ]
+ },
+ "gdn_recurrent_dtype": "fp32_requested",
+ "ppl": {
+  "wt2": {
+   "ppl8": 7.7235,
+   "ppl16": 6.5079,
+   "nll16": 15343.7156,
+   "tokens16": 8192,
+   "ppl16_old511": 6.5085,
+   "sec": 27.3
+  },
+  "code": {
+   "ppl8": 2.2505,
+   "ppl16": 2.3008,
+   "nll16": 6826.0661,
+   "tokens16": 8192,
+   "ppl16_old511": 2.3023,
+   "sec": 21.2
+  }
+ },
+ "matched16_wt2_ppl": 6.5079,
+ "matched16_code_ppl": 2.3008,
+ "micro_eval": "17/20",
+ "micro_strict": "17/20",
+ "micro_orig10": "10/10",
+ "micro_pass": 17,
+ "micro_strict_pass": 17,
+ "micro_orig10_pass": 10,
+ "micro_sec": 27.6,
+ "micro_details": [
+  {
+   "expected": "888",
+   "got": "888",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "31",
+   "got": "31",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "5",
+   "got": "**5**",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "55",
+   "got": "55",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "fed",
+   "got": "fed",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "1024",
+   "got": "1024",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "28",
+   "got": "28",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "13",
+   "got": "**13**",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "{2, 3}",
+   "got": "{2, 3}",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "O(log n)",
+   "got": "O(log n)",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "420",
+   "got": "419",
+   "ok": false,
+   "strict_ok": false
+  },
+  {
+   "expected": "68",
+   "got": "68",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "12",
+   "got": "12",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "343",
+   "got": "343",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "91",
+   "got": "91",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "ant-bee-cat",
+   "got": "ant-bee-cat",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "20",
+   "got": "**35**\n\n- `29 % 6` = 5 (remainder)\n- `29",
+   "ok": false,
+   "strict_ok": false
+  },
+  {
+   "expected": "720",
+   "got": "720",
+   "ok": true,
+   "strict_ok": true
+  },
+  {
+   "expected": "56",
+   "got": "**68**",
+   "ok": false,
+   "strict_ok": false
+  },
+  {
+   "expected": "O(n log n)",
+   "got": "O(n log n)",
+   "ok": true,
+   "strict_ok": true
+  }
+ ],
+ "cap50": {
+  "gsm8k": 23,
+  "gsm8k_n": 25,
+  "python": 16,
+  "python_n": 25,
+  "total": 39,
+  "n": 50
+ },
+ "cap50_sec": 193.3,
+ "cap50_details": [
+  {
+   "id": "gsm8k_00",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Tom sails from 1 PM to 4 PM, which is 3 hours at 10 mph.\n\nDistance traveled = 10 mph \u00d7 3 hours = 30 miles.\n\nOn the return trip, he travels 30 miles at 6 mph.\n\nTime = 30 miles \u00f7 6 mph = 5 hours.\n\n5",
+   "out_chars": 196,
+   "out_tokens": 77,
+   "sec": 8.34
+  },
+  {
+   "id": "gsm8k_01",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "The Doubtfire sisters adopted 7 kittens.\n\nPatchy had thrice the number of adopted kittens: 3 \u00d7 7 = 21 kittens.\nTrixie had 12 kittens.\n\nTotal kittens: 7 + 21 + 12 = 40\n\n40",
+   "out_chars": 170,
+   "out_tokens": 65,
+   "sec": 5.92
+  },
+  {
+   "id": "gsm8k_02",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Janet's costs:\n\n1. **Material cost:** $500\n2. **Jeweler cost:** $800\n3. **Insurance cost:** 10% of ($500 + $800) = 10% of $1,300 = $130\n\n**Total paid:** $500 + $800 + $130 = $1,430\n\n1430",
+   "out_chars": 186,
+   "out_tokens": 100,
+   "sec": 6.87
+  },
+  {
+   "id": "gsm8k_03",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Jim watches TV for 2 hours and reads for half that time, which is 1 hour.\n\nEach session: 2 + 1 = 3 hours.\n\nPer week (3 sessions): 3 \u00d7 3 = 9 hours.\n\nOver 4 weeks: 9 \u00d7 4 = 36 hours.\n\n36",
+   "out_chars": 183,
+   "out_tokens": 72,
+   "sec": 5.09
+  },
+  {
+   "id": "gsm8k_04",
+   "kind": "gsm8k",
+   "ok": false,
+   "extra": false,
+   "got": "Starting with Bo: Bo has 40 crabs.\n\nMonic has 4 fewer crabs than Bo: 40 - 4 = 36 crabs.\n\nRani has ten more crabs than Monic: 36 + 10 = 46 crabs.\n\nTotal: 40 + 36 + 46 = 116.\n\n116",
+   "out_chars": 177,
+   "out_tokens": 88,
+   "sec": 6.01
+  },
+  {
+   "id": "gsm8k_05",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Each duck needs 3.5 pounds of insects per week.\n\nFor 10 ducks: 10 \u00d7 3.5 = 35 pounds per week.\n\nConverting to daily: 35 \u00f7 7 = 5 pounds per day.\n\n5",
+   "out_chars": 145,
+   "out_tokens": 59,
+   "sec": 5.36
+  },
+  {
+   "id": "gsm8k_06",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "**Step 1: Determine the number of cups and plates.**\n\n- Twenty dozen cups = 20 \u00d7 12 = 240 cups\n- Half a dozen plates = 6 plates\n\n**Step 2: Calculate the total cost of the plates.**\n\n- Total cost of pl",
+   "out_chars": 479,
+   "out_tokens": 183,
+   "sec": 11.9
+  },
+  {
+   "id": "gsm8k_07",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "## Step-by-Step Solution\n\n**Kalinda's rate:** 4 pieces per minute\n\n**Mom's rate:** Half of Kalinda's rate = 4 / 2 = 2 pieces per minute\n\n**Combined rate:** 4 + 2 = 6 pieces per minute\n\n**Time to compl",
+   "out_chars": 366,
+   "out_tokens": 125,
+   "sec": 8.37
+  },
+  {
+   "id": "gsm8k_08",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Ann is 9 years old. Her brother is twice her age, so he is 9 \u00d7 2 = 18 years old. In 3 years, her brother will be 18 + 3 = 21 years old.\n\n21",
+   "out_chars": 139,
+   "out_tokens": 55,
+   "sec": 3.96
+  },
+  {
+   "id": "gsm8k_09",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Half of 10,000 steps is 5,000 steps from school walks. Adding the 1,000 steps with his friend gives 6,000 steps so far. Since he had 2,000 steps left after his jog, his jog consisted of 10,000 \u2212 6,000",
+   "out_chars": 229,
+   "out_tokens": 100,
+   "sec": 6.95
+  },
+  {
+   "id": "gsm8k_10",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Joey starts with 214 points and scores 26, bringing his total to 214 + 26 = 240.\n\nMarcy starts with 225 points and scores 10, bringing her total to 225 + 10 = 235.\n\nJoey's lead is 240 - 235 = 5.\n\n5",
+   "out_chars": 197,
+   "out_tokens": 89,
+   "sec": 6.26
+  },
+  {
+   "id": "gsm8k_11",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "## Step-by-Step Solution\n\n**Step 1: Find the original cost per balloon.**\n\nTotal cost for 20 balloons = $900\n\nCost per balloon = $900 \u00f7 20 = **$45**\n\n**Step 2: Find the new cost per balloon after the ",
+   "out_chars": 373,
+   "out_tokens": 137,
+   "sec": 9.24
+  },
+  {
+   "id": "gsm8k_12",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Starting with 50 fairies.\n\nHalf as many as Katelyn saw join: 50 / 2 = 25 fairies join.\n\nTotal now: 50 + 25 = 75 fairies.\n\nThen 30 fly away: 75 - 30 = 45 fairies remaining.\n\n45",
+   "out_chars": 175,
+   "out_tokens": 78,
+   "sec": 5.57
+  },
+  {
+   "id": "gsm8k_13",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Step 1: Sarah bought $300 worth of books at $15 each.\nNumber of books = $300 \u00f7 $15 = 20 books\n\nStep 2: She gave an equal number of books to her 4 kids.\nBooks per child = 20 \u00f7 4 = 5 books\n\n5",
+   "out_chars": 189,
+   "out_tokens": 75,
+   "sec": 5.42
+  },
+  {
+   "id": "gsm8k_14",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Mariah used 1/4 of a skein and her grandma used 1/2 of a skein.\n\n**Step 1: Find the total fraction used.**\n\n1/4 + 1/2 = 1/4 + 2/4 = 3/4\n\n**Step 2: Convert to yards.**\n\n3/4 \u00d7 364 = 273\n\n273\n\n**Answer:*",
+   "out_chars": 206,
+   "out_tokens": 97,
+   "sec": 6.77
+  },
+  {
+   "id": "gsm8k_15",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "One son is 12, the other is 12 - 4 = 8 years old.\n\nTotal candles needed: 12 + 8 = 20 candles.\n\nPacks needed: 20 \u00f7 5 = 4 packs.\n\nCost: 4 \u00d7 $3 = $12.\n\n12",
+   "out_chars": 151,
+   "out_tokens": 73,
+   "sec": 5.28
+  },
+  {
+   "id": "gsm8k_16",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Each of the 40 customers gave Rafaela a $20 tip, so Rafaela received 40 \u00d7 $20 = $800 in tips.\n\nJulieta received 10% less than Rafaela, so Julieta received $800 - ($800 \u00d7 0.10) = $800 - $80 = $720 in t",
+   "out_chars": 279,
+   "out_tokens": 119,
+   "sec": 8.03
+  },
+  {
+   "id": "gsm8k_17",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "**Step 1:** Total burritos ordered = 600\n\n**Step 2:** Burritos eaten by students = 50 students \u00d7 10 burritos = 500\n\n**Step 3:** Burritos eaten by Mr. George = 20\n\n**Step 4:** Total burritos consumed =",
+   "out_chars": 267,
+   "out_tokens": 110,
+   "sec": 7.42
+  },
+  {
+   "id": "gsm8k_18",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Each student sold 10 lollipops at $0.8 each, earning $8.00 per student.\n\nEach lollipop cost $0.5 to buy, so the profit per lollipop is $0.8 - $0.5 = $0.3.\n\nProfit per student: 10 \u00d7 $0.3 = $3.00.\n\nTota",
+   "out_chars": 247,
+   "out_tokens": 107,
+   "sec": 7.21
+  },
+  {
+   "id": "gsm8k_19",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Ted buys 3 books at $16 each: 3 \u00d7 16 = $48.\n\nTed buys 3 pencils at $6 each: 3 \u00d7 6 = $18.\n\nTotal spent: 48 + 18 = $66.\n\n66",
+   "out_chars": 121,
+   "out_tokens": 63,
+   "sec": 4.65
+  },
+  {
+   "id": "gsm8k_20",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "To find the new enrollment, first calculate 20% of 50:\n\n50 \u00d7 0.20 = 10\n\nThen add that increase to the original number:\n\n50 + 10 = 60\n\n60",
+   "out_chars": 136,
+   "out_tokens": 55,
+   "sec": 4.03
+  },
+  {
+   "id": "gsm8k_21",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Each fish needs $1 worth of food per day. With 3 fish, Jen spends $3 per day on food. May has 31 days, so the total cost is 3 \u00d7 31 = $93.\n\n93",
+   "out_chars": 141,
+   "out_tokens": 52,
+   "sec": 3.85
+  },
+  {
+   "id": "gsm8k_22",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Low setting: 1 liter/day\nMedium setting: 2 liters/day\nHigh setting: 4 liters/day\n\n3 days on low: 3 \u00d7 1 = 3 liters\n3 days on medium: 3 \u00d7 2 = 6 liters\n5 days on high: 5 \u00d7 4 = 20 liters\n\nTotal: 3 + 6 + 2",
+   "out_chars": 217,
+   "out_tokens": 90,
+   "sec": 6.35
+  },
+  {
+   "id": "gsm8k_23",
+   "kind": "gsm8k",
+   "ok": true,
+   "extra": false,
+   "got": "Eve originally had 20 pomelos.\n\nShe is left with 1/4 of what she originally had:\n1/4 \u00d7 20 = 5 pomelos remaining.\n\nThe number she gave away is the difference:\n20 \u2212 5 = 15\n\n#### 15",
+   "out_chars": 178,
+   "out_tokens": 66,
+   "sec": 4.87
+  },
+  {
+   "id": "gsm8k_24",
+   "kind": "gsm8k",
+   "ok": false,
+   "extra": false,
+   "got": "Alexandra raises $430.\n\nKim raises $320 more than Alexandra: $430 + $320 = $750.\n\nSarah raises $300.\n\nMaryam raises $400 more than Sarah: $300 + $400 = $700.\n\nTotal: $430 + $750 + $300 + $700 = $2180.",
+   "out_chars": 206,
+   "out_tokens": 104,
+   "sec": 7.23
+  },
+  {
+   "id": "py01",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "[16, 12, 8]",
+   "out_chars": 11,
+   "out_tokens": 12,
+   "sec": 1.39
+  },
+  {
+   "id": "py02",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "{'b': 20, 'c': 30}",
+   "out_chars": 18,
+   "out_tokens": 15,
+   "sec": 1.59
+  },
+  {
+   "id": "py03",
+   "kind": "python_output",
+   "ok": false,
+   "extra": false,
+   "got": "naitnuq",
+   "out_chars": 7,
+   "out_tokens": 5,
+   "sec": 0.9
+  },
+  {
+   "id": "py04",
+   "kind": "python_output",
+   "ok": false,
+   "extra": false,
+   "got": "60",
+   "out_chars": 2,
+   "out_tokens": 3,
+   "sec": 0.83
+  },
+  {
+   "id": "py05",
+   "kind": "python_output",
+   "ok": false,
+   "extra": false,
+   "got": "['fig', 'pear', 'kiwi', 'banana']",
+   "out_chars": 33,
+   "out_tokens": 14,
+   "sec": 1.49
+  },
+  {
+   "id": "py06",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "[3, 4] [1, 2]",
+   "out_chars": 13,
+   "out_tokens": 13,
+   "sec": 1.44
+  },
+  {
+   "id": "py07",
+   "kind": "python_output",
+   "ok": false,
+   "extra": false,
+   "got": "5 2 4",
+   "out_chars": 5,
+   "out_tokens": 6,
+   "sec": 1.01
+  },
+  {
+   "id": "py08",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "ptq:003:1.5",
+   "out_chars": 11,
+   "out_tokens": 11,
+   "sec": 1.32
+  },
+  {
+   "id": "py09",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "720",
+   "out_chars": 3,
+   "out_tokens": 4,
+   "sec": 0.9
+  },
+  {
+   "id": "py10",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "[1, 9, 25]",
+   "out_chars": 10,
+   "out_tokens": 11,
+   "sec": 1.35
+  },
+  {
+   "id": "py11",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "['0a10', '1b20', '2c30']",
+   "out_chars": 24,
+   "out_tokens": 19,
+   "sec": 1.82
+  },
+  {
+   "id": "py12",
+   "kind": "python_output",
+   "ok": false,
+   "extra": false,
+   "got": "3 2 3",
+   "out_chars": 5,
+   "out_tokens": 6,
+   "sec": 0.99
+  },
+  {
+   "id": "py13",
+   "kind": "python_output",
+   "ok": false,
+   "extra": true,
+   "got": "1+4+16+25 = 46",
+   "out_chars": 14,
+   "out_tokens": 14,
+   "sec": 1.47
+  },
+  {
+   "id": "py14",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "18",
+   "out_chars": 2,
+   "out_tokens": 3,
+   "sec": 0.83
+  },
+  {
+   "id": "py15",
+   "kind": "python_output",
+   "ok": false,
+   "extra": false,
+   "got": "[1, 2, 3, 4] [1, 2, 3, 4] 8",
+   "out_chars": 27,
+   "out_tokens": 27,
+   "sec": 2.29
+  },
+  {
+   "id": "py16",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "[0, 9, 9, 4, 5]",
+   "out_chars": 15,
+   "out_tokens": 16,
+   "sec": 1.63
+  },
+  {
+   "id": "py17",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "5 0.01 0.01",
+   "out_chars": 11,
+   "out_tokens": 12,
+   "sec": 1.38
+  },
+  {
+   "id": "py18",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "False True",
+   "out_chars": 10,
+   "out_tokens": 3,
+   "sec": 0.82
+  },
+  {
+   "id": "py19",
+   "kind": "python_output",
+   "ok": false,
+   "extra": false,
+   "got": "('x', 3) z",
+   "out_chars": 10,
+   "out_tokens": 8,
+   "sec": 1.14
+  },
+  {
+   "id": "py20",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "[(1, 2), (1, 3), (1, 4), (2, 3)] 6",
+   "out_chars": 34,
+   "out_tokens": 27,
+   "sec": 2.38
+  },
+  {
+   "id": "py21",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "25",
+   "out_chars": 2,
+   "out_tokens": 3,
+   "sec": 0.9
+  },
+  {
+   "id": "py22",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "3",
+   "out_chars": 1,
+   "out_tokens": 2,
+   "sec": 0.81
+  },
+  {
+   "id": "py23",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "[6, -1, 4]",
+   "out_chars": 10,
+   "out_tokens": 10,
+   "sec": 1.29
+  },
+  {
+   "id": "py24",
+   "kind": "python_output",
+   "ok": true,
+   "extra": true,
+   "got": "GAMMA-BETA-ALPHA",
+   "out_chars": 16,
+   "out_tokens": 9,
+   "sec": 1.18
+  },
+  {
+   "id": "py25",
+   "kind": "python_output",
+   "ok": false,
+   "extra": false,
+   "got": "3 2 7 15",
+   "out_chars": 8,
+   "out_tokens": 9,
+   "sec": 1.17
+  }
+ ],
+ "kld_heldout": {
+  "label": "Qwen4 35B-A3B 2.5 P1",
+  "model_dir": "<work>/models/exl3_qwen4_35b_a3b_2.5_p1",
+  "golden_dir": "<work>/qwen4_golden_heldout",
+  "positions": 7152,
+  "kld": {
+   "mean": 0.1450197696685791,
+   "median": 0.0316295325756073,
+   "p99": 1.5823280811309814,
+   "p99_9": 4.492319107055664,
+   "max": 6.42236328125
+  },
+  "top1_agreement": 0.8682885906040269,
+  "ppl": {
+   "candidate": 4.574600633392969,
+   "reference": 4.520901098401111,
+   "ratio": 1.0118780601086033
+  },
+  "_meta": {
+   "docs_scored": 16,
+   "of_docs": 16,
+   "excluded_max_tokens_docs": 0,
+   "max_tokens_filter": 0,
+   "kv_protocol": "fp16 KV",
+   "recurrent_dtype": "fp32",
+   "sec": 35.0
+  }
+ },
+ "speed": {
+  "speed_kv8": {
+   "speed_prompt_tokens": 3580,
+   "speed_gen_tokens": 512,
+   "speed_requested_gen_tokens": 512,
+   "speed_decode_tokens": 511,
+   "speed_prefill_sec": 7.11,
+   "speed_decode_sec": 27.519,
+   "speed_total_sec": 34.629,
+   "speed_prefill_tok_s": 503.54,
+   "speed_tok_s": 18.57,
+   "speed_total_tok_s": 14.79,
+   "speed_sec": 27.52,
+   "kv_bits": 8,
+   "recurrent_dtype": "fp32",
+   "ngram_mode": "ram"
+  },
+  "speed_kv4": {
+   "speed_prompt_tokens": 3580,
+   "speed_gen_tokens": 512,
+   "speed_requested_gen_tokens": 512,
+   "speed_decode_tokens": 511,
+   "speed_prefill_sec": 5.155,
+   "speed_decode_sec": 29.634,
+   "speed_total_sec": 34.788,
+   "speed_prefill_tok_s": 694.53,
+   "speed_tok_s": 17.24,
+   "speed_total_tok_s": 14.72,
+   "speed_sec": 29.63,
+   "kv_bits": 4,
+   "recurrent_dtype": "fp32",
+   "ngram_mode": "ram"
+  },
+  "speed_kvfp16": {
+   "speed_prompt_tokens": 3580,
+   "speed_gen_tokens": 512,
+   "speed_requested_gen_tokens": 512,
+   "speed_decode_tokens": 511,
+   "speed_prefill_sec": 3.722,
+   "speed_decode_sec": 33.038,
+   "speed_total_sec": 36.76,
+   "speed_prefill_tok_s": 961.94,
+   "speed_tok_s": 15.47,
+   "speed_total_tok_s": 13.93,
+   "speed_sec": 33.04,
+   "kv_bits": "fp16",
+   "recurrent_dtype": "fp32",
+   "ngram_mode": "ram"
+  },
+  "speed_kv8_ngram_disk": {
+   "speed_prompt_tokens": 3580,
+   "speed_gen_tokens": 512,
+   "speed_requested_gen_tokens": 512,
+   "speed_decode_tokens": 511,
+   "speed_prefill_sec": 2.62,
+   "speed_decode_sec": 31.783,
+   "speed_total_sec": 34.403,
+   "speed_prefill_tok_s": 1366.56,
+   "speed_tok_s": 16.08,
+   "speed_total_tok_s": 14.88,
+   "speed_sec": 31.78,
+   "kv_bits": 8,
+   "recurrent_dtype": "fp32",
+   "ngram_mode": "disk"
+  },
+  "speed_kv4_ngram_disk": {
+   "speed_prompt_tokens": 3580,
+   "speed_gen_tokens": 512,
+   "speed_requested_gen_tokens": 512,
+   "speed_decode_tokens": 511,
+   "speed_prefill_sec": 2.643,
+   "speed_decode_sec": 31.396,
+   "speed_total_sec": 34.04,
+   "speed_prefill_tok_s": 1354.45,
+   "speed_tok_s": 16.28,
+   "speed_total_tok_s": 15.04,
+   "speed_sec": 31.4,
+   "kv_bits": 4,
+   "recurrent_dtype": "fp32",
+   "ngram_mode": "disk"
+  },
+  "speed_kvfp16_ngram_disk": {
+   "speed_prompt_tokens": 3580,
+   "speed_gen_tokens": 512,
+   "speed_requested_gen_tokens": 512,
+   "speed_decode_tokens": 511,
+   "speed_prefill_sec": 2.662,
+   "speed_decode_sec": 31.512,
+   "speed_total_sec": 34.174,
+   "speed_prefill_tok_s": 1344.72,
+   "speed_tok_s": 16.22,
+   "speed_total_tok_s": 14.98,
+   "speed_sec": 31.51,
+   "kv_bits": "fp16",
+   "recurrent_dtype": "fp32",
+   "ngram_mode": "disk"
+  }
+ },
+ "total_sec": 788.7
+}

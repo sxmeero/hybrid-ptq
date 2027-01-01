@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: "hybrid-ptq: Single-24 GB-GPU Stock ExLlamaV3 Quantization and Frozen-Trellis OnQ-Scale Recovery"
+message: "If you use hybrid-ptq, its family priors, or its stock EXL3 checkpoints, please cite this repository."
+type: software
+version: "1.0.0"
+date-released: "2027-01-01"
+license: MIT
+repository-code: "https://github.com/sxmeero/hybrid-ptq"
+authors:
+  - alias: "sxmeero"
+keywords:
+  - quantization
+  - exllamav3
+  - post-training-quantization
+  - hybrid-models
+  - gated-delta-net
+  - mixture-of-experts
+  - trellis-quantization

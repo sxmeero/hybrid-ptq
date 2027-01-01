@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install lint & test tools
+        run: pip install ruff pytest
+      - name: Ruff check & format
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Public hygiene test
+        run: pytest hybrid_ptq/tests/test_public_hygiene.py -v
+      - name: Guard file sizes and forbidden paths
+        run: |
+          python - <<'PY'
+          import sys
+          from pathlib import Path
+
+          root = Path(".")
+          bad = []
+          for p in root.rglob("*"):
+              if ".git" in p.parts or not p.is_file():
+                  continue
+              rel = p.relative_to(root).as_posix()
+              if p.stat().st_size > 2 * 1024 * 1024:
+                  bad.append(f"file > 2 MB: {rel} ({p.stat().st_size} bytes)")
+              if p.suffix in (".log", ".pt", ".pth", ".safetensors", ".gguf", ".bin", ".jsonl"):
+                  bad.append(f"forbidden extension: {rel}")
+              if any(seg in p.parts for seg in (".gcp_tmp", ".qwen4_probe")):
+                  bad.append(f"forbidden scratch dir: {rel}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("File size and artifact guard passed.")
+          PY
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install CPU PyTorch and package
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]"
+      - name: Run CPU test suite
+        run: pytest -m "not gpu" -v
+      - name: CLI entrypoint smoke test
+        run: |
+          hybrid-ptq --help
+          hybrid-ptq compile --help
+
+  prior-and-vram-dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install CPU package
+        run: pip install -e .
+      - name: Validate priors and VRAM DP dry-runs
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from hybrid_ptq.adapters import get_adapter, load_prior
+          from hybrid_ptq.adapters.qwen3_hybrid import build_qwen38_27b_spec
+          from hybrid_ptq.adapters.qwen4_moe import build_qwen4_35b_spec
+          from hybrid_ptq.core.vram_compiler import compile_allocation
+
+          priors_dir = Path("hybrid_ptq/priors")
+          prior_files = sorted(priors_dir.glob("*.json"))
+          assert prior_files, "No prior JSON files found"
+          for pf in prior_files:
+              data = json.loads(pf.read_text(encoding="utf-8"))
+              assert data["floors"]["head_bits"] >= 6.0, f"{pf.name}: head_bits < 6"
+              assert data["floors"]["mtp_bits"] >= 5.0, f"{pf.name}: mtp_bits < 5"
+              assert data["runtime"]["gdn_recurrent_dtype"] == "fp32", f"{pf.name}: non-fp32 GDN"
+              print(f"Prior validated: {pf.name} (family={data['family']}, v={data['version']})")
+
+          # Qwen3.8-27B dry-runs across 8.44, 12, 16, 24 GB resident caps
+          q3_adapter = get_adapter(name="qwen3_hybrid")
+          q3_spec = build_qwen38_27b_spec()
+          q3_prior = load_prior(priors_dir / "qwen3_hybrid.json")
+          for cap in (8.44, 12.0, 16.0, 24.0):
+              allowed = None if cap <= 8.5 else q3_prior["allowed_bits_trunk_upgrade"]
+              res = compile_allocation(q3_spec, q3_prior, resident_budget_gb=cap,
+                                       adapter=q3_adapter, allowed_bits_trunk=allowed)
+              pred = res["allocation"]["predicted_resident_gb"]
+              assert pred <= cap + 1e-4, f"Qwen3 27B overshoot: {pred} > {cap}"
+              print(f"Qwen3.8-27B cap={cap:.2f} GB -> pred={pred:.4f} GB (ok)")
+
+          # Qwen4-35B-A3B dry-runs across 11.8, 12, 16, 24 GB resident caps
+          q4_adapter = get_adapter(name="qwen4_moe")
+          q4_spec = build_qwen4_35b_spec()
+          q4_prior = load_prior(priors_dir / "qwen4_moe.json")
+          for cap in (11.8, 12.0, 16.0, 24.0):
+              res = compile_allocation(q4_spec, q4_prior, resident_budget_gb=cap, adapter=q4_adapter)
+              pred = res["allocation"]["predicted_resident_gb"]
+              assert pred <= cap + 1e-4, f"Qwen4 35B overshoot: {pred} > {cap}"
+              print(f"Qwen4-35B-A3B cap={cap:.2f} GB -> pred={pred:.4f} GB (ok)")
+          PY

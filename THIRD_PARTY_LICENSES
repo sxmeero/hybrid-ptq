@@ -1,0 +1,27 @@
+Third-Party Licenses and Attributions
+=====================================
+
+This repository (`hybrid-ptq`) is licensed under the MIT License (see `LICENSE`).
+
+1. ExLlamaV3 (`turboderp-org/exllamav3`, v1.7.6)
+   License: MIT License
+   Copyright (c) 2025 Turboderp
+   Source: https://github.com/turboderp-org/exllamav3
+
+   `hybrid-ptq` imports upstream ExLlamaV3 at runtime and implements compatible
+   tensor-format helpers (including the 64x64 block-packed upper-triangle
+   Hessian layout and stock `mul1` EXL3 `.trellis`/`.suh`/`.svh` export format).
+   No ExLlamaV3 source files are vendored in this repository.
+
+2. Quantized Model Checkpoints (Distributed Separately on Hugging Face)
+   Base models `Qwen/Qwen3.8-27B` and `Qwen/Qwen4-35B-A3B` are licensed under
+   the Apache License, Version 2.0 (Copyright 2026 Alibaba Cloud). Quantized
+   model checkpoints released on Hugging Face carry the Apache-2.0 `LICENSE`
+   and a top-level `NOTICE` file detailing modifications, and are NOT bundled
+   in this MIT code repository. No Apache-2.0 Qwen tokenizer or model modules
+   are copied into this repository.
+
+3. Evaluation Datasets (Fetched Dynamically at Runtime, Never Vendored)
+   - `StillDeadcode/qwen3.8-27b-quant-challenge` (mixed-open dataset on Hugging
+     Face Hub; raw JSONL rows are never committed to this repository).
+   - Standard public evaluation corpora (WikiText-2, GSM8K, code benchmarks).

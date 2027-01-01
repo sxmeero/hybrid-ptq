@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Pre-Quantized Stock EXL3 Checkpoints (Hugging Face)
+    url: https://huggingface.co/sxmeero
+    about: Download verified Apache-2.0 Qwen3.8-27B and Qwen4-35B-A3B stock EXL3 checkpoints.
+  - name: Upstream ExLlamaV3
+    url: https://github.com/turboderp-org/exllamav3
+    about: Runtime issues with stock ExLlamaV3 loading or kernels belong upstream.

@@ -1,0 +1,1515 @@
+"""Stabilized frozen-trellis OnQ recovery for stock EXL3 hybrid models (L4 24 GB safe).
+
+Trainable (FP32 masters): EXL3 ``svh`` + 2-sided ``suh_mult`` (folded into .suh on export) +
+RMSNorm / Qwen3_5RMSNormGated weights.  Frozen: trellis, suh, embeddings (host CPU), GDN/Mamba
+scalar state and FP32 recurrent state.
+
+Loss: candidate-wise Dynamic KL with reverse-KL sign fix (alpha_v = sg[p_v/(p_v+q_v)]) over
+teacher top-k + tail, chunked lm_head projection (never materialises [T, vocab] logits).
+
+Stabilization (Phase 4 fix for P2 over-sharpening):
+  * lr_svh in [2e-4, 3e-4] (default 2.5e-4), lr_norm 2.5e-5
+  * linear warmup (warmup_frac default 0.08) + cosine decay
+  * grad_clip <= 0.5
+  * mid + final checkpoints persisted to trained_params*.pt
+  * accept_gate evaluates alpha in {1.0, 0.75, 0.5} (full step -> 0.75 -> 0.5 fallback)
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import glob
+import json
+import math
+import os
+import random
+import shutil
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file
+
+from . import accept_gate, export_stock, fp32_state
+
+LOG_ZERO = -1e30
+
+
+def log(msg: str, prefix: str = "onq") -> None:
+    print(f"[{prefix} {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# Differentiable unit-svh EXL3 linear (ExLlamaV3 [in, out] layout)
+# ---------------------------------------------------------------------------------------------
+
+
+class DenseUnitLayer:
+    """Reference [in, out] layer used in CPU tests."""
+
+    def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None = None):
+        assert weight.dim() == 2
+        self.in_features, self.out_features = weight.shape
+        self.weight = weight
+        self.bias = bias
+        self._cached_weight = None
+
+    def cache_weight(self, enable: bool = True):
+        self._cached_weight = self.weight if enable else None
+
+    def forward_unit(self, x: torch.Tensor) -> torch.Tensor:
+        assert x.shape[-1] == self.in_features
+        return x @ self.weight.to(x.dtype)
+
+    def reconstruct_unit_weight(self) -> torch.Tensor:
+        assert tuple(self.weight.shape) == (self.in_features, self.out_features)
+        return self._cached_weight if self._cached_weight is not None else self.weight
+
+
+class EXL3UnitLayer:
+    """Wrap ExLlamaV3 LinearEXL3 as a unit-svh differentiable layer (bias outside svh)."""
+
+    def __init__(self, inner, config=None):
+        from exllamav3.modules.quant.exl3 import LinearEXL3
+
+        self.in_features = inner.in_features
+        self.out_features = inner.out_features
+        self.bias = inner.bias
+        unit_svh = torch.ones_like(inner.svh)
+        self._cached_weight = None
+        self.unit = LinearEXL3(
+            inner.config if config is None else config,
+            inner.in_features,
+            inner.out_features,
+            scale=None,
+            su=None,
+            sv=None,
+            suh=inner.suh,
+            svh=unit_svh,
+            trellis=inner.trellis,
+            mcg=inner.mcg_tensor,
+            mul1=inner.mul1_tensor,
+            bias=None,
+            out_dtype=torch.half,
+            key=inner.key,
+        )
+
+    @classmethod
+    def from_unit_inner(cls, unit, bias=None):
+        obj = cls.__new__(cls)
+        obj.in_features = unit.in_features
+        obj.out_features = unit.out_features
+        obj.bias = bias
+        obj._cached_weight = None
+        obj.unit = unit
+        return obj
+
+    def cache_weight(self, enable: bool = True):
+        if enable:
+            if self._cached_weight is None:
+                self._cached_weight = self._reconstruct_uncached()
+        else:
+            self._cached_weight = None
+
+    def _reconstruct_uncached(self) -> torch.Tensor:
+        w = self.unit.get_weight_tensor()
+        assert tuple(w.shape) == (self.in_features, self.out_features), (
+            f"EXL3 orientation bug: {tuple(w.shape)} != [in={self.in_features}, out={self.out_features}]"
+        )
+        return w
+
+    def forward_unit(self, x: torch.Tensor) -> torch.Tensor:
+        assert x.shape[-1] == self.in_features
+        in_dtype = x.dtype
+        xh = x.to(torch.half).contiguous()
+        if self._cached_weight is not None:
+            y = xh @ self._cached_weight
+            return y.to(in_dtype) if in_dtype != torch.half else y
+        rows = xh.numel() // self.in_features
+        if rows <= 144 or getattr(self.unit.config.infer_params, "no_reconstruct", False):
+            y = self.unit.bc.run_alloc(xh, self.out_features, False)
+        else:
+            y = self.unit.reconstruct_hgemm(xh, torch.half)
+        return y.to(in_dtype) if in_dtype != torch.half else y
+
+    def reconstruct_unit_weight(self) -> torch.Tensor:
+        if self._cached_weight is not None:
+            return self._cached_weight
+        return self._reconstruct_uncached()
+
+
+class EXL3SVHFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, layer, svh: torch.Tensor) -> torch.Tensor:
+        y_base = layer.forward_unit(x)
+        bias = getattr(layer, "bias", None)
+        y = y_base * svh.to(y_base.dtype)
+        if bias is not None:
+            y = y + bias.to(y.dtype)
+        ctx.save_for_backward(y_base, svh)
+        ctx.layer = layer
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor):
+        y_base, svh = ctx.saved_tensors
+        layer = ctx.layer
+        lead = tuple(range(grad_y.ndim - 1))
+        grad_svh = (grad_y.float() * y_base.float()).sum(dim=lead)
+        if grad_svh.shape != svh.shape:
+            grad_svh = grad_svh.reshape(svh.shape)
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            w = layer.reconstruct_unit_weight()
+            assert (
+                w.dim() == 2
+                and w.shape[0] == layer.in_features
+                and w.shape[1] == layer.out_features
+            )
+            gy_s = (grad_y.float() * svh.float()).to(w.dtype)
+            gy_2d = gy_s.reshape(-1, gy_s.shape[-1])
+            grad_x = (gy_2d @ w.t()).reshape(grad_y.shape[:-1] + (w.shape[0],)).to(grad_y.dtype)
+            if getattr(layer, "_cached_weight", None) is not w:
+                del w
+            del gy_2d
+        return grad_x, None, grad_svh.to(svh.dtype)
+
+
+def exl3_svh_linear(x: torch.Tensor, layer, svh: torch.Tensor) -> torch.Tensor:
+    return EXL3SVHFunction.apply(x, layer, svh)
+
+
+# ---------------------------------------------------------------------------------------------
+# Chunked lm_head + Dynamic KL (reverse-KL sign fix)
+# ---------------------------------------------------------------------------------------------
+
+
+def choose_seq_cap(
+    device_vram_gb: float = 24.0,
+    peak_estimate_gb: float | None = None,
+    requested: int = 4096,
+    safe_peak_gb: float = 18.0,
+) -> int:
+    if device_vram_gb <= 24.5:
+        if requested >= 8192 and peak_estimate_gb is not None and peak_estimate_gb <= safe_peak_gb:
+            return 8192
+        return min(int(requested), 4096)
+    return int(requested)
+
+
+def iter_chunk_logits(
+    hidden: torch.Tensor, project_fn: Callable[[torch.Tensor], torch.Tensor], chunk_size: int = 256
+):
+    assert chunk_size > 0
+    t = hidden.shape[0]
+    for s in range(0, t, chunk_size):
+        e = min(s + chunk_size, t)
+        logits = project_fn(hidden[s:e])
+        if logits.dim() == 3 and logits.shape[0] == 1:
+            logits = logits.squeeze(0)
+        yield s, logits.float()
+
+
+def _cell_loss(p, log_p, q, log_q, eps: float = 1e-9) -> torch.Tensor:
+    """Candidate-wise Dynamic KL cell loss: (p - q) * (log p - log q) >= 0, reverse-KL safe."""
+    alpha = (p / (p + q + eps)).detach()
+    p_safe = p.clamp_min(eps)
+    q_safe = q.clamp_min(eps)
+    log_p_safe = torch.where(p > 0, log_p, torch.log(p_safe))
+    log_q_safe = torch.where(q > 0, log_q, torch.log(q_safe))
+    term_p = alpha * p * (log_p_safe - log_q_safe)
+    term_q = (1.0 - alpha) * q * (log_q_safe - log_p_safe)
+    return term_p + term_q
+
+
+def dynamic_kl_from_logits(
+    logits: torch.Tensor,
+    teacher_idx: torch.Tensor,
+    teacher_logp: torch.Tensor,
+    teacher_tail: torch.Tensor | None = None,
+    gen_mask: torch.Tensor | None = None,
+    student_topk: int = 0,
+    eps: float = 1e-9,
+):
+    c, v = logits.shape
+    dev = logits.device
+    logits = logits.float()
+    log_q_full = F.log_softmax(logits, dim=-1)
+    t_idx = teacher_idx.to(dev)
+    t_logp = teacher_logp.float().to(dev)
+    p_t = t_logp.exp()
+    if teacher_tail is None:
+        p_tail = torch.clamp(1.0 - p_t.sum(dim=1), min=eps)
+    else:
+        p_tail = torch.clamp(teacher_tail.float().to(dev), min=eps)
+    logq_t = log_q_full.gather(1, t_idx)
+    q_t = logq_t.exp()
+    if student_topk and student_topk > 0:
+        s_logq, s_idx = torch.topk(log_q_full, k=student_topk, dim=-1)
+        dup = (s_idx.unsqueeze(-1) == t_idx.unsqueeze(1)).any(dim=-1)
+        v_rem = max(v - t_idx.shape[1], 1)
+        p_u = p_tail / float(v_rem)
+        n_nondup = (~dup).to(p_tail.dtype).sum(dim=1)
+        p_s = torch.where(dup, torch.zeros_like(s_logq), p_u.unsqueeze(1).expand_as(s_logq))
+        log_p_s = torch.where(
+            dup,
+            torch.zeros_like(s_logq),
+            torch.log(p_u.clamp_min(eps)).unsqueeze(1).expand_as(s_logq),
+        )
+        q_s = torch.where(dup, torch.zeros_like(s_logq), s_logq.exp())
+        logq_s = torch.where(dup, torch.zeros_like(s_logq), s_logq)
+        p_tail_rem = torch.clamp(p_tail - n_nondup * p_u, min=eps)
+        p = torch.cat([p_t, p_s], dim=1)
+        log_p = torch.cat([t_logp, log_p_s], dim=1)
+        q = torch.cat([q_t, q_s], dim=1)
+        log_q = torch.cat([logq_t, logq_s], dim=1)
+    else:
+        p_tail_rem = p_tail
+        p, log_p, q, log_q = p_t, t_logp, q_t, logq_t
+    q_sum = q.sum(dim=1)
+    q_tail = torch.clamp(1.0 - q_sum, min=eps)
+    p_all = torch.cat([p, p_tail_rem.unsqueeze(1)], dim=1)
+    log_p_all = torch.cat([log_p, torch.log(p_tail_rem).unsqueeze(1)], dim=1)
+    q_all = torch.cat([q, q_tail.unsqueeze(1)], dim=1)
+    log_q_all = torch.cat([log_q, torch.log(q_tail).unsqueeze(1)], dim=1)
+    cells = _cell_loss(p_all, log_p_all, q_all, log_q_all, eps=eps)
+    row_loss = cells.sum(dim=1)
+    kl = (p_all * (log_p_all - log_q_all)).sum(dim=1)
+    mask = (
+        torch.ones(c, dtype=torch.bool, device=dev) if gen_mask is None else gen_mask.to(dev).bool()
+    )
+    return row_loss, kl, mask
+
+
+def chunked_dynamic_kl_backward(
+    hidden,
+    project_fn,
+    teacher_idx,
+    teacher_logp,
+    teacher_tail=None,
+    gen_mask=None,
+    chunk_size=256,
+    student_topk=0,
+    loss_scale=None,
+    do_backward=True,
+    eps=1e-9,
+) -> dict:
+    """Chunked projection + Dynamic KL with backward per chunk (no full [T, V] logits)."""
+    assert hidden.dim() == 2, f"hidden must be [T, H], got {tuple(hidden.shape)}"
+    t = hidden.shape[0]
+    total_loss = total_kl = 0.0
+    total_count = 0
+    row_kls = []
+    if gen_mask is None:
+        n_mask_total = t
+    else:
+        n_mask_total = int(gen_mask.bool().sum().item())
+    if loss_scale is None:
+        loss_scale = 1.0 / max(n_mask_total, 1)
+    for s, logits in iter_chunk_logits(hidden, project_fn, chunk_size):
+        e = min(s + chunk_size, t)
+        tm = None if gen_mask is None else gen_mask[s:e]
+        row_loss, row_kl, mask = dynamic_kl_from_logits(
+            logits,
+            teacher_idx[s:e],
+            teacher_logp[s:e],
+            None if teacher_tail is None else teacher_tail[s:e],
+            gen_mask=tm,
+            student_topk=student_topk,
+            eps=eps,
+        )
+        masked = row_loss * mask.to(row_loss.dtype)
+        chunk_sum = masked.sum()
+        cnt = int(mask.sum().item())
+        total_loss += float(chunk_sum.detach().double().item())
+        total_kl += float((row_kl * mask.to(row_kl.dtype)).sum().detach().double().item())
+        total_count += cnt
+        row_kls.append(row_kl.detach()[mask].cpu())
+        if do_backward and chunk_sum.requires_grad:
+            (chunk_sum * loss_scale).backward()
+        del logits, row_loss, row_kl, masked, chunk_sum
+    return {
+        "loss_mean": total_loss / max(total_count, 1),
+        "kl_mean": total_kl / max(total_count, 1),
+        "count": total_count,
+        "row_kl": torch.cat(row_kls) if row_kls else torch.zeros(0),
+        "loss_scale": loss_scale,
+    }
+
+
+class _ChunkedLMHeadKL(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden,
+        layer,
+        svh,
+        suh_mult,
+        teacher_idx,
+        teacher_logp,
+        teacher_tail,
+        gen_mask,
+        chunk_size,
+        student_topk,
+        loss_scale,
+        need_svh_grad,
+        need_suh_grad,
+        metrics,
+    ):
+        t = hidden.shape[0]
+        total_loss = total_kl = 0.0
+        count = 0
+        if hasattr(layer, "cache_weight"):
+            layer.cache_weight(True)
+        with torch.no_grad():
+            h_det = hidden.detach()
+            sv = svh.detach()
+            sm = suh_mult.detach()
+            for s in range(0, t, chunk_size):
+                e = min(s + chunk_size, t)
+                h_scaled = h_det[s:e] * sm.to(h_det.dtype)
+                yb = layer.forward_unit(h_scaled)
+                logits = yb * sv.to(yb.dtype)
+                bias = getattr(layer, "bias", None)
+                if bias is not None:
+                    logits = logits + bias.to(logits.dtype)
+                row_loss, row_kl, mask = dynamic_kl_from_logits(
+                    logits,
+                    teacher_idx[s:e],
+                    teacher_logp[s:e],
+                    None if teacher_tail is None else teacher_tail[s:e],
+                    gen_mask=None if gen_mask is None else gen_mask[s:e],
+                    student_topk=student_topk,
+                )
+                total_loss += float((row_loss * mask.to(row_loss.dtype)).sum().double().item())
+                total_kl += float((row_kl * mask.to(row_kl.dtype)).sum().double().item())
+                count += int(mask.sum().item())
+                del logits, yb
+        loss_mean = total_loss / max(count, 1)
+        ctx.save_for_backward(
+            hidden,
+            svh,
+            suh_mult,
+            teacher_idx,
+            teacher_logp,
+            teacher_tail if teacher_tail is not None else torch.zeros(0),
+            gen_mask if gen_mask is not None else torch.zeros(0, dtype=torch.bool),
+        )
+        ctx.layer = layer
+        ctx.chunk_size = chunk_size
+        ctx.student_topk = student_topk
+        ctx.loss_scale = loss_scale
+        ctx.need_svh_grad = need_svh_grad
+        ctx.need_suh_grad = need_suh_grad
+        ctx.has_tail = teacher_tail is not None
+        ctx.has_mask = gen_mask is not None
+        ctx.count = max(count, 1)
+        if metrics is not None:
+            metrics.update(
+                {"loss_mean": loss_mean, "kl_mean": total_kl / max(count, 1), "count": count}
+            )
+        return torch.tensor(loss_mean * loss_scale, dtype=torch.float32, device=hidden.device)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        hidden, svh, suh_mult, t_idx, t_logp, t_tail, gmask = ctx.saved_tensors
+        layer = ctx.layer
+        t = hidden.shape[0]
+        grad_hidden = torch.zeros_like(hidden)
+        grad_svh = torch.zeros_like(svh) if ctx.need_svh_grad else None
+        grad_suh = torch.zeros_like(suh_mult) if ctx.need_suh_grad else None
+        scale = float(grad_out.item()) * ctx.loss_scale
+        if hasattr(layer, "cache_weight") and getattr(layer, "_cached_weight", None) is None:
+            layer.cache_weight(True)
+        with torch.enable_grad():
+            for s in range(0, t, ctx.chunk_size):
+                e = min(s + ctx.chunk_size, t)
+                h = hidden[s:e].detach().requires_grad_(True)
+                sv = svh.detach().requires_grad_(True) if ctx.need_svh_grad else svh.detach()
+                sm = (
+                    suh_mult.detach().requires_grad_(True)
+                    if ctx.need_suh_grad
+                    else suh_mult.detach()
+                )
+                h_scaled = h * sm.to(h.dtype)
+                logits = EXL3SVHFunction.apply(h_scaled, layer, sv)
+                row_loss, _row_kl, mask = dynamic_kl_from_logits(
+                    logits,
+                    t_idx[s:e],
+                    t_logp[s:e],
+                    t_tail[s:e] if ctx.has_tail else None,
+                    gen_mask=gmask[s:e] if ctx.has_mask else None,
+                    student_topk=ctx.student_topk,
+                )
+                loss = (row_loss * mask.to(row_loss.dtype)).sum() / ctx.count
+                loss.backward()
+                grad_hidden[s:e] = h.grad
+                if ctx.need_svh_grad:
+                    grad_svh += sv.grad
+                if ctx.need_suh_grad:
+                    grad_suh += sm.grad
+                del logits, row_loss, h, sv, sm, h_scaled
+        if hasattr(layer, "cache_weight"):
+            layer.cache_weight(False)
+        grad_hidden = grad_hidden * scale
+        if grad_svh is not None:
+            grad_svh = grad_svh * scale
+        if grad_suh is not None:
+            grad_suh = grad_suh * scale
+        return (
+            grad_hidden,
+            None,
+            grad_svh,
+            grad_suh,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def chunked_lm_head_dynamic_kl(
+    hidden,
+    layer,
+    svh,
+    teacher_idx,
+    teacher_logp,
+    teacher_tail=None,
+    gen_mask=None,
+    chunk_size=256,
+    student_topk=64,
+    loss_scale=1.0,
+    metrics=None,
+    suh_mult=None,
+):
+    if suh_mult is None:
+        suh_mult = torch.ones(layer.in_features, dtype=torch.float32, device=hidden.device)
+    return _ChunkedLMHeadKL.apply(
+        hidden,
+        layer,
+        svh,
+        suh_mult,
+        teacher_idx,
+        teacher_logp,
+        teacher_tail,
+        gen_mask,
+        chunk_size,
+        student_topk,
+        loss_scale,
+        bool(svh.requires_grad),
+        bool(suh_mult.requires_grad),
+        metrics,
+    )
+
+
+def kld_summary(kl: torch.Tensor) -> dict:
+    kl = kl.float().flatten()
+    n = kl.numel()
+    if n == 0:
+        return {"count": 0}
+    s = torch.sort(kl).values
+
+    def q(p):
+        idx = min(n - 1, max(0, int(round(p * (n - 1)))))
+        return float(s[idx].item())
+
+    return {
+        "count": int(n),
+        "mean": float(kl.mean().item()),
+        "median": float(kl.median().item()),
+        "p99": q(0.99),
+        "p99_9": q(0.999),
+        "max": float(kl.max().item()),
+    }
+
+
+def chunked_kld_eval(
+    hidden,
+    project_fn,
+    teacher_idx,
+    teacher_logp,
+    teacher_tail=None,
+    gen_mask=None,
+    chunk_size=256,
+    eps=1e-9,
+) -> dict:
+    t = hidden.shape[0]
+    kls = []
+    top1_ok = 0
+    top1_n = 0
+    for s, logits in iter_chunk_logits(hidden, project_fn, chunk_size):
+        e = min(s + chunk_size, t)
+        tm = None if gen_mask is None else gen_mask[s:e]
+        row_loss, row_kl, mask = dynamic_kl_from_logits(
+            logits,
+            teacher_idx[s:e],
+            teacher_logp[s:e],
+            None if teacher_tail is None else teacher_tail[s:e],
+            gen_mask=tm,
+            student_topk=0,
+            eps=eps,
+        )
+        pred = logits.argmax(dim=-1)
+        agree = (pred == teacher_idx[s:e, 0].to(logits.device)).float()
+        if tm is not None:
+            agree = agree * tm.float()
+        top1_ok += float(agree.sum().item())
+        top1_n += int(mask.sum().item())
+        kls.append(row_kl[mask].cpu())
+    kl = torch.cat(kls) if kls else torch.zeros(0)
+    return {"kl_summary": kld_summary(kl), "top1": top1_ok / max(top1_n, 1), "count": top1_n}
+
+
+# ---------------------------------------------------------------------------------------------
+# Student modules + builder
+# ---------------------------------------------------------------------------------------------
+
+
+class EXL3LinearModule(nn.Module):
+    def __init__(self, unit_layer, orig_svh: torch.Tensor, key: str):
+        super().__init__()
+        self.unit_layer = unit_layer
+        self.svh = nn.Parameter(orig_svh.detach().float().clone())
+        self.suh_mult = nn.Parameter(torch.ones(unit_layer.in_features, dtype=torch.float32))
+        self.key = key
+
+    def forward(self, x):
+        x = x * self.suh_mult.to(x.dtype)
+        return exl3_svh_linear(x, self.unit_layer, self.svh)
+
+
+class TrainableRMSNorm(nn.Module):
+    """Qwen3_5RMSNorm: y = norm(x) * (1 + weight) with FP32 master weight."""
+
+    def __init__(self, eps: float, weight: torch.Tensor):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(weight.detach().float().clone())
+
+    def forward(self, x):
+        xf = x.float()
+        y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+        y = y * (1.0 + self.weight)
+        return y.to(x.dtype)
+
+
+class TrainableRMSNormGated(nn.Module):
+    """Qwen3_5RMSNormGated with FP32 master weight, exact HF math."""
+
+    def __init__(self, eps: float, weight: torch.Tensor):
+        super().__init__()
+        self.eps = float(eps)
+        self.weight = nn.Parameter(weight.detach().float().clone())
+
+    def forward(self, hidden_states, gate):
+        input_dtype = hidden_states.dtype
+        x = hidden_states.float()
+        variance = x.pow(2).mean(-1, keepdim=True)
+        x = x * torch.rsqrt(variance + self.eps)
+        x = self.weight.to(input_dtype) * x.to(input_dtype)
+        x = x * F.silu(gate.float())
+        return x.to(input_dtype)
+
+
+def hf_to_exl3_key(hf_name: str) -> str:
+    if hf_name.startswith("model."):
+        return "model.language_model." + hf_name[len("model.") :]
+    return hf_name
+
+
+def _replace_module(model: nn.Module, name: str, new_module: nn.Module):
+    if "." in name:
+        parent_name, attr = name.rsplit(".", 1)
+        parent = model.get_submodule(parent_name)
+    else:
+        parent, attr = model, name
+    setattr(parent, attr, new_module)
+
+
+def load_text_exl3_tensors(exl3_dir: str) -> dict:
+    tensors = {}
+    for f in sorted(glob.glob(os.path.join(exl3_dir, "*.safetensors"))):
+        d = load_file(f)
+        for k, v in d.items():
+            if k.startswith("model.language_model.") or k == "lm_head" or k.startswith("lm_head."):
+                tensors[k] = v
+        del d
+    return tensors
+
+
+def materialize_nonquant(
+    model: nn.Module, tensors: dict, device: str, embed_device: str = "cpu"
+) -> None:
+    for name, p in list(model.named_parameters()):
+        if p.device.type != "meta":
+            continue
+        key = hf_to_exl3_key(name)
+        if key not in tensors:
+            raise KeyError(f"missing non-quantized tensor {key} for HF param {name}")
+        t = tensors.pop(key)
+        requires_grad = p.requires_grad
+        if "embed_tokens" in name:
+            new_p = nn.Parameter(
+                t.to(dtype=torch.float16, device=embed_device), requires_grad=requires_grad
+            )
+        elif "A_log" in name or "dt_bias" in name:
+            new_p = nn.Parameter(
+                t.to(dtype=torch.float32, device=device), requires_grad=requires_grad
+            )
+        else:
+            new_p = nn.Parameter(
+                t.to(dtype=torch.float16, device=device), requires_grad=requires_grad
+            )
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            parent = model.get_submodule(parent_name)
+        else:
+            parent, attr = model, name
+        parent._parameters[attr] = new_p
+
+
+def build_student_27b(
+    hf_dir: str, exl3_dir: str, device: str = "cuda:0", embed_device: str = "cpu"
+):
+    from exllamav3 import Config
+    from exllamav3.modules.quant.exl3 import LinearEXL3 as InnerEXL3
+    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5RMSNorm,
+        Qwen3_5RMSNormGated,
+        Qwen3_5TextRotaryEmbedding,
+    )
+
+    t0 = time.time()
+    cfg = AutoConfig.from_pretrained(hf_dir)
+    with torch.device("meta"):
+        student = AutoModelForCausalLM.from_config(cfg, dtype=torch.float16)
+    log(
+        f"built meta text model: {type(student).__name__}, layers={len(student.model.layers)}, "
+        f"hidden={student.config.hidden_size}"
+    )
+    tensors = load_text_exl3_tensors(exl3_dir)
+    exl3_cfg = Config.from_directory(exl3_dir)
+    log(f"loaded EXL3 text tensors: {len(tensors)} keys ({time.time() - t0:.1f}s)")
+
+    exl3_modules = {}
+    norm_modules = {}
+    for name, module in list(student.named_modules()):
+        if isinstance(module, nn.Linear):
+            key = hf_to_exl3_key(name)
+            if key + ".trellis" not in tensors:
+                continue
+            suh = tensors.pop(key + ".suh").to(device)
+            svh = tensors.pop(key + ".svh").to(device)
+            trellis = tensors.pop(key + ".trellis").to(device)
+            mcg = tensors.pop(key + ".mcg", None)
+            mul1 = tensors.pop(key + ".mul1", None)
+            if mcg is not None:
+                mcg = mcg.to(device)
+            if mul1 is not None:
+                mul1 = mul1.to(device)
+            in_f, out_f = suh.numel(), svh.numel()
+            unit_inner = InnerEXL3(
+                exl3_cfg,
+                in_f,
+                out_f,
+                None,
+                None,
+                None,
+                suh=suh,
+                svh=torch.ones_like(svh),
+                trellis=trellis,
+                mcg=mcg,
+                mul1=mul1,
+                bias=None,
+                out_dtype=torch.half,
+                key=key,
+            )
+            unit_layer = EXL3UnitLayer.from_unit_inner(unit_inner)
+            new_mod = EXL3LinearModule(unit_layer, svh, key)
+            new_mod.suh_mult.data = new_mod.suh_mult.data.to(device)
+            _replace_module(student, name, new_mod)
+            exl3_modules[key] = new_mod
+
+    for name, module in list(student.named_modules()):
+        if type(module) is Qwen3_5RMSNorm:
+            key = hf_to_exl3_key(name) + ".weight"
+            if key not in tensors:
+                raise KeyError(f"missing norm tensor {key}")
+            w = tensors.pop(key)
+            new_norm = TrainableRMSNorm(module.eps, w)
+            new_norm.to(device)
+            _replace_module(student, name, new_norm)
+            norm_modules[key] = new_norm
+        elif type(module) is Qwen3_5RMSNormGated:
+            key = hf_to_exl3_key(name) + ".weight"
+            if key not in tensors:
+                raise KeyError(f"missing gated norm tensor {key}")
+            w = tensors.pop(key)
+            eps = getattr(module, "variance_epsilon", getattr(module, "eps", 1e-6))
+            new_norm = TrainableRMSNormGated(eps, w)
+            new_norm.to(device)
+            _replace_module(student, name, new_norm)
+            norm_modules[key] = new_norm
+
+    materialize_nonquant(student, tensors, device=device, embed_device=embed_device)
+    leftover = [
+        k for k in tensors if k.endswith((".weight", ".bias")) or ".suh" in k or ".svh" in k
+    ]
+    if leftover:
+        log(f"warning: {len(leftover)} unused text tensors, e.g. {leftover[:5]}")
+    del tensors
+
+    rot = Qwen3_5TextRotaryEmbedding(student.model.config)
+    student.model.rotary_emb = rot.to(device)
+    gdn_info = fp32_state.patch_hf_gdn_fp32(student)
+    student.config.use_cache = False
+    for p in student.parameters():
+        p.requires_grad_(False)
+    svh_params, norm_params = [], []
+    for m in exl3_modules.values():
+        m.svh.requires_grad_(True)
+        m.suh_mult.requires_grad_(True)
+        svh_params.extend([m.svh, m.suh_mult])
+    for m in norm_modules.values():
+        m.weight.requires_grad_(True)
+        norm_params.append(m.weight)
+    # use_reentrant=False is REQUIRED: frozen embed inputs silently zero grads otherwise.
+    student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    n_svh = sum(p.numel() for p in svh_params)
+    n_norm = sum(p.numel() for p in norm_params)
+    emb = student.model.embed_tokens.weight
+    log(
+        f"student built in {time.time() - t0:.1f}s: {len(exl3_modules)} EXL3 linears "
+        f"({n_svh} svh+suh_mult params), {len(norm_modules)} norms ({n_norm} params), "
+        f"embed {tuple(emb.shape)} {emb.dtype} on {emb.device}, gdn={gdn_info}"
+    )
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return student, exl3_modules, norm_modules, svh_params, norm_params
+
+
+def hidden_from_ids(student, ids: torch.Tensor, device: str = "cuda:0") -> torch.Tensor:
+    if ids.dim() == 2:
+        ids = ids[0]
+    emb = student.model.embed_tokens
+    x = F.embedding(ids.to(emb.weight.device), emb.weight)
+    x = x.to(device=device, dtype=torch.float16).unsqueeze(0)
+    out = student.model(inputs_embeds=x, use_cache=False)
+    return out.last_hidden_state[0]
+
+
+# ---------------------------------------------------------------------------------------------
+# Segments, sampler, eval
+# ---------------------------------------------------------------------------------------------
+
+
+def teacher_topk_from_hidden(
+    hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    topk: int = 64,
+    chunk_size: int = 256,
+    weight_layout: str = "out_in",
+) -> dict:
+    t = hidden.shape[0]
+    idxs, logps, tails = [], [], []
+    w = lm_head_weight if lm_head_weight.dtype == torch.float32 else lm_head_weight.float()
+    for s in range(0, t, chunk_size):
+        h = hidden[s : s + chunk_size].float()
+        logits = h @ (w.t() if weight_layout == "out_in" else w)
+        lp = F.log_softmax(logits, dim=-1)
+        top_lp, top_i = torch.topk(lp, k=topk, dim=-1)
+        tail = torch.clamp(1.0 - top_lp.exp().sum(dim=-1), min=1e-9)
+        idxs.append(top_i.to(torch.int32).cpu())
+        logps.append(top_lp.to(torch.float16).cpu())
+        tails.append(tail.to(torch.float32).cpu())
+    del w
+    return {"idx": torch.cat(idxs), "logp": torch.cat(logps), "tail": torch.cat(tails)}
+
+
+def slice_segments(payload: dict):
+    out = []
+    off = 0
+    for T, dom, src in zip(
+        payload["seg_lens"], payload["seg_domains"], payload["seg_sources"], strict=False
+    ):
+        out.append(
+            {
+                "input_ids": payload["input_ids"][off : off + T].long(),
+                "idx": payload["idx"][off : off + T].long(),
+                "logp": payload["logp"][off : off + T].float(),
+                "tail": payload["tail"][off : off + T].float(),
+                "gen_mask": payload["gen_mask"][off : off + T].bool(),
+                "domain": dom,
+                "source": src,
+            }
+        )
+        off += T
+    return out
+
+
+def make_eval_sets(segments):
+    by_dom = defaultdict(list)
+    for s in segments:
+        by_dom[s["domain"]].append(s)
+    return dict(by_dom)
+
+
+class BalancedSampler:
+    def __init__(self, segments, weights=None, seed=0):
+        self.rng = random.Random(seed)
+        self.by_dom = defaultdict(list)
+        for s in segments:
+            self.by_dom[s["domain"]].append(s)
+        self.domains = sorted(self.by_dom)
+        self.weights = weights or {d: 1.0 for d in self.domains}
+        self.orders = {d: [] for d in self.domains}
+        self.pos = {d: 0 for d in self.domains}
+
+    def next(self):
+        ds = [d for d in self.domains if self.by_dom[d]]
+        tot = sum(self.weights.get(d, 1.0) for d in ds)
+        r = self.rng.random() * tot
+        acc = 0.0
+        chosen = ds[-1]
+        for d in ds:
+            acc += self.weights.get(d, 1.0)
+            if r <= acc:
+                chosen = d
+                break
+        if self.pos[chosen] >= len(self.orders[chosen]):
+            order = list(self.by_dom[chosen])
+            self.rng.shuffle(order)
+            self.orders[chosen] = order
+            self.pos[chosen] = 0
+        seg = self.orders[chosen][self.pos[chosen]]
+        self.pos[chosen] += 1
+        return seg
+
+
+@torch.no_grad()
+def evaluate_domains(student_hidden_fn, project_fn, eval_sets, chunk_size: int = 256) -> dict:
+    per_domain = {}
+    pooled = []
+    for domain, batches in eval_sets.items():
+        kls = []
+        top1_ok = top1_n = 0
+        for b in batches:
+            hidden = student_hidden_fn(b["input_ids"])
+            t = hidden.shape[0]
+            for s, logits in iter_chunk_logits(hidden, project_fn, chunk_size):
+                e = min(s + chunk_size, t)
+                tm = b["gen_mask"][s:e].bool()
+                _rl, row_kl, mask = dynamic_kl_from_logits(
+                    logits,
+                    b["idx"][s:e],
+                    b["logp"][s:e],
+                    None if b.get("tail") is None else b["tail"][s:e],
+                    gen_mask=tm,
+                    student_topk=0,
+                )
+                kls.append(row_kl[mask].cpu())
+                pred = logits.argmax(dim=-1)
+                agree = (pred == b["idx"][s:e, 0].to(logits.device)).float() * mask.float()
+                top1_ok += float(agree.sum().item())
+                top1_n += int(mask.sum().item())
+        kl_cat = torch.cat(kls) if kls else torch.zeros(0)
+        pooled.append(kl_cat)
+        per_domain[domain] = {**kld_summary(kl_cat), "top1": top1_ok / max(top1_n, 1)}
+    pooled_kl = torch.cat(pooled) if pooled else torch.zeros(0)
+    return {"domains": per_domain, "pooled": kld_summary(pooled_kl)}
+
+
+@torch.no_grad()
+def eval_student_27b(student, exl3_modules, eval_segs, device="cuda:0", chunk_size=256):
+    lm_head = exl3_modules["lm_head"]
+    was_training = student.training
+    student.eval()
+
+    def hidden_fn(ids):
+        return hidden_from_ids(student, ids, device=device)
+
+    def project_fn(h_chunk):
+        h_scaled = h_chunk * lm_head.suh_mult.to(h_chunk.dtype)
+        return EXL3SVHFunction.apply(h_scaled, lm_head.unit_layer, lm_head.svh)
+
+    eval_sets = make_eval_sets(eval_segs)
+    lm_head.unit_layer.cache_weight(True)
+    try:
+        res = evaluate_domains(hidden_fn, project_fn, eval_sets, chunk_size=chunk_size)
+    finally:
+        lm_head.unit_layer.cache_weight(False)
+        student.train(was_training)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    tot = ok = 0.0
+    for st in res["domains"].values():
+        n = float(st.get("count", 0))
+        tot += n
+        ok += float(st.get("top1", 0.0)) * n
+    res["pooled"]["top1"] = ok / max(tot, 1.0)
+    return res
+
+
+# ---------------------------------------------------------------------------------------------
+# Stabilized config + training
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass
+class RecoverConfig:
+    lr_svh: float = 2.5e-4
+    lr_norm: float = 2.5e-5
+    weight_decay: float = 0.0
+    betas: tuple[float, float] = (0.9, 0.95)
+    warmup_frac: float = 0.08
+    grad_clip: float = 0.5
+    grad_accum: int = 4
+    lm_head_chunk: int = 256
+    student_topk: int = 64
+    teacher_topk: int = 64
+    seq_cap: int = 4096
+    alpha_fallback: tuple[float, ...] = (1.0, 0.75, 0.5)
+    device_vram_gb: float = 24.0
+
+    def validate(self):
+        if int(self.seq_cap) < 1:
+            raise ValueError(f"seq_cap must be >= 1, got {self.seq_cap}")
+        if not (2e-4 <= float(self.lr_svh) <= 3e-4):
+            raise ValueError(f"lr_svh {self.lr_svh} outside stabilized range [2e-4, 3e-4]")
+        if float(self.grad_clip) > 0.5 + 1e-9:
+            raise ValueError(f"grad_clip {self.grad_clip} exceeds 0.5")
+        if int(self.seq_cap) > 4096 and float(self.device_vram_gb) <= 24.5:
+            raise ValueError("seq_cap > 4096 unsafe on 24 GB")
+        return self
+
+
+def cosine_lr(step: int, total_steps: int, base_lr: float, warmup_frac: float = 0.08) -> float:
+    total_steps = max(int(total_steps), 1)
+    warmup = max(1, int(round(total_steps * float(warmup_frac))))
+    if step < warmup:
+        return base_lr * float(step + 1) / float(warmup)
+    progress = min(1.0, (step - warmup) / max(1, total_steps - warmup))
+    return base_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+def make_optimizer(svh_params, norm_params, cfg: RecoverConfig):
+    groups = []
+    if svh_params:
+        groups.append({"params": svh_params, "lr": cfg.lr_svh, "name": "svh"})
+    if norm_params:
+        groups.append({"params": norm_params, "lr": cfg.lr_norm, "name": "norm"})
+    if not groups:
+        raise ValueError("no trainable parameters")
+    return torch.optim.AdamW(groups, lr=cfg.lr_svh, betas=cfg.betas, weight_decay=cfg.weight_decay)
+
+
+def snapshot_params(exl3_modules: dict, norm_modules: dict) -> dict:
+    return {
+        "svh": {k: m.svh.detach().cpu().float().clone() for k, m in exl3_modules.items()},
+        "suh_mult": {k: m.suh_mult.detach().cpu().float().clone() for k, m in exl3_modules.items()},
+        "norms": {k: m.weight.detach().cpu().float().clone() for k, m in norm_modules.items()},
+    }
+
+
+def apply_params(exl3_modules: dict, norm_modules: dict, params: dict) -> dict:
+    """Apply params dict (svh/suh_mult/norms; missing keys untouched)."""
+    counts = {"svh": 0, "suh_mult": 0, "norms": 0}
+    with torch.no_grad():
+        for key, mod in exl3_modules.items():
+            if key in params.get("svh", {}):
+                mod.svh.copy_(params["svh"][key].float().to(mod.svh.device).to(mod.svh.dtype))
+                counts["svh"] += 1
+            if key in params.get("suh_mult", {}):
+                mod.suh_mult.copy_(
+                    params["suh_mult"][key].float().to(mod.suh_mult.device).to(mod.suh_mult.dtype)
+                )
+                counts["suh_mult"] += 1
+        for key, mod in norm_modules.items():
+            if key in params.get("norms", {}):
+                mod.weight.copy_(
+                    params["norms"][key].float().to(mod.weight.device).to(mod.weight.dtype)
+                )
+                counts["norms"] += 1
+    return counts
+
+
+def train_student_27b(
+    student,
+    exl3_modules,
+    norm_modules,
+    cfg: RecoverConfig,
+    train_segs,
+    steps: int,
+    seed: int = 0,
+    log_every: int = 2,
+    work_dir: str | None = None,
+    mid_steps: tuple[int, ...] = (48,),
+    eval_fn: Callable[[int], dict] | None = None,
+    eval_steps: tuple[int, ...] = (),
+) -> tuple[list, dict, list[int]]:
+    lm_head = exl3_modules["lm_head"]
+    has_rollouts = any(str(s.get("domain", "")).startswith("rollout_") for s in train_segs)
+    if has_rollouts:
+        weights = {
+            "prose": 0.10,
+            "code": 0.10,
+            "math": 0.05,
+            "agentic": 0.05,
+            "chat_multi": 0.10,
+            "rollout_agentic": 0.25,
+            "rollout_math": 0.125,
+            "rollout_prose": 0.125,
+        }
+    else:
+        weights = {"prose": 0.25, "code": 0.25, "math": 0.15, "agentic": 0.20, "chat_multi": 0.15}
+    sampler = BalancedSampler(train_segs, weights=weights, seed=seed)
+    svh_params = [m.svh for m in exl3_modules.values()] + [
+        m.suh_mult for m in exl3_modules.values()
+    ]
+    norm_params = [
+        p for p in student.parameters() if p.requires_grad and not any(p is q for q in svh_params)
+    ]
+    opt = make_optimizer(svh_params, norm_params, cfg)
+    student.train()
+    history = []
+    mid_evals = {}
+    saved_mid_steps: list[int] = []
+    mid_steps = set(int(x) for x in mid_steps)
+    eval_steps = set(int(x) for x in eval_steps)
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    t0 = time.time()
+    for step in range(int(steps)):
+        opt.zero_grad(set_to_none=True)
+        for g in opt.param_groups:
+            base = cfg.lr_svh if g.get("name") == "svh" else cfg.lr_norm
+            g["lr"] = cosine_lr(step, steps, base, cfg.warmup_frac)
+        step_loss = step_kl = 0.0
+        step_cnt = 0
+        for _ in range(int(cfg.grad_accum)):
+            seg = sampler.next()
+            ids, idx, logp, tail = seg["input_ids"], seg["idx"], seg["logp"], seg["tail"]
+            gm = seg["gen_mask"]
+            cap = int(cfg.seq_cap)
+            if ids.numel() > cap:
+                ids, idx, logp, tail = ids[:cap], idx[:cap], logp[:cap], tail[:cap]
+                gm = gm[:cap].clone()
+                gm[-1] = False
+            ids = ids.to("cuda:0")
+            hidden = hidden_from_ids(student, ids, device="cuda:0")
+            metrics = {}
+            loss = chunked_lm_head_dynamic_kl(
+                hidden,
+                lm_head.unit_layer,
+                lm_head.svh,
+                idx.to("cuda:0"),
+                logp.to("cuda:0"),
+                tail.to("cuda:0"),
+                gm.to("cuda:0"),
+                chunk_size=cfg.lm_head_chunk,
+                student_topk=cfg.student_topk,
+                loss_scale=1.0 / cfg.grad_accum,
+                metrics=metrics,
+                suh_mult=lm_head.suh_mult,
+            )
+            loss.backward()
+            step_loss += metrics["loss_mean"]
+            step_kl += metrics["kl_mean"]
+            step_cnt += metrics["count"]
+            del hidden, loss
+        gn = torch.nn.utils.clip_grad_norm_(
+            [p for p in student.parameters() if p.requires_grad], cfg.grad_clip
+        )
+        opt.step()
+        rec = {
+            "step": step + 1,
+            "loss": step_loss / cfg.grad_accum,
+            "kl": step_kl / cfg.grad_accum,
+            "count": step_cnt,
+            "grad_norm": float(gn.item() if torch.is_tensor(gn) else gn),
+            "lr_svh": opt.param_groups[0]["lr"],
+            "vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2)
+            if torch.cuda.is_available()
+            else 0.0,
+            "sec": round(time.time() - t0, 1),
+        }
+        history.append(rec)
+        if work_dir and (
+            (step + 1) in mid_steps or (eval_fn is not None and (step + 1) in eval_steps)
+        ):
+            path = os.path.join(work_dir, f"trained_params_step{step + 1}.pt")
+            torch.save({**snapshot_params(exl3_modules, norm_modules), "step": step + 1}, path)
+            saved_mid_steps.append(int(step + 1))
+            log(f"saved mid-run checkpoint step {step + 1}: {path}")
+        if work_dir and eval_fn is not None and (step + 1) in eval_steps:
+            res = eval_fn(step + 1)
+            mid_evals[step + 1] = res
+            p = res["pooled"]
+            log(
+                f"mid-eval step {step + 1}: pooled mean={p['mean']:.5f} "
+                f"median={p['median']:.5f} p99.9={p['p99_9']:.5f} max={p['max']:.4f} "
+                f"top1={p.get('top1', 0.0):.4f}"
+            )
+            for d, st in res["domains"].items():
+                log(
+                    f"  mid {step + 1} {d}: mean={st['mean']:.5f} p99.9={st['p99_9']:.5f} "
+                    f"max={st['max']:.4f} top1={st['top1']:.4f}"
+                )
+        if (step + 1) % log_every == 0 or step == 0 or step == steps - 1:
+            log(
+                f"step {rec['step']}/{steps} loss={rec['loss']:.4f} kl={rec['kl']:.4f} "
+                f"grad={rec['grad_norm']:.3f} lr={rec['lr_svh']:.2e} "
+                f"vram={rec['vram_gb']}GB seq_cap={cfg.seq_cap} t={rec['sec']}s"
+            )
+    student.eval()
+    return history, mid_evals, saved_mid_steps
+
+
+# ---------------------------------------------------------------------------------------------
+# High-level recovery + gate + export
+# ---------------------------------------------------------------------------------------------
+
+
+def run_recovery(args) -> dict:
+    from . import calibrate
+
+    os.makedirs(args.work_dir, exist_ok=True)
+    if args.export and args.out_dir and os.path.exists(args.out_dir):
+        # Fail fast before training: export_patched_model refuses to overwrite an existing
+        # directory, and the cleanup path must never delete a pre-existing user directory.
+        raise FileExistsError(f"export out_dir already exists: {args.out_dir}")
+    calibrate.set_deterministic(args.seed)
+    train_payload = torch.load(args.calib_train, map_location="cpu", weights_only=False)
+    eval_payload = torch.load(args.calib_eval, map_location="cpu", weights_only=False)
+    train_segs = slice_segments(train_payload)
+    eval_segs = slice_segments(eval_payload)
+    rollout_segs = []
+    if args.rollout_targets and os.path.exists(args.rollout_targets):
+        rollout_segs = slice_segments(
+            torch.load(args.rollout_targets, map_location="cpu", weights_only=False)
+        )
+        train_segs = train_segs + rollout_segs
+    else:
+        log(f"warning: rollout targets missing ({args.rollout_targets}); training golden only")
+    log(
+        f"train segs={len(train_segs)} ({sum(len(s['input_ids']) for s in train_segs)} tok, "
+        f"{sum(int(s['gen_mask'].sum()) for s in train_segs)} masked), rollouts={len(rollout_segs)}, "
+        f"eval segs={len(eval_segs)} ({sum(len(s['input_ids']) for s in eval_segs)} tok)"
+    )
+
+    cfg = RecoverConfig(
+        lr_svh=args.lr_svh,
+        lr_norm=args.lr_norm,
+        grad_accum=args.grad_accum,
+        lm_head_chunk=args.lm_head_chunk,
+        student_topk=args.teacher_topk,
+        teacher_topk=args.teacher_topk,
+        seq_cap=args.seq_len,
+        warmup_frac=args.warmup_frac,
+        grad_clip=args.grad_clip,
+        alpha_fallback=tuple(args.alpha_fallback),
+    )
+    cfg.validate()
+    log(
+        f"stabilized config: lr_svh={cfg.lr_svh} lr_norm={cfg.lr_norm} warmup={cfg.warmup_frac} "
+        f"grad_clip={cfg.grad_clip} seq_cap={cfg.seq_cap} steps={args.steps} "
+        f"grad_accum={cfg.grad_accum} alphas={cfg.alpha_fallback}"
+    )
+
+    student, exl3_modules, norm_modules, _svh, _norm = build_student_27b(
+        args.hf_dir,
+        args.exl3_dir,
+        device="cuda:0",
+        embed_device="cpu",
+    )
+    orig_params = snapshot_params(exl3_modules, norm_modules)
+
+    t0 = time.time()
+    before = None
+    if args.eval:
+        log("evaluating before recovery")
+        before = eval_student_27b(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+        p = before["pooled"]
+        log(
+            f"before: pooled mean={p['mean']:.5f} median={p['median']:.5f} "
+            f"p99.9={p['p99_9']:.5f} max={p['max']:.4f} top1={p.get('top1', 0):.4f}"
+        )
+        for d, st in before["domains"].items():
+            log(
+                f"  before {d}: mean={st['mean']:.5f} p99.9={st['p99_9']:.5f} "
+                f"max={st['max']:.4f} top1={st['top1']:.4f}"
+            )
+        Path(args.work_dir, "before_eval.json").write_text(json.dumps(before, indent=1))
+
+    mid_steps = tuple(int(x) for x in str(args.mid_steps).split(",") if x.strip())
+    eval_steps = tuple(int(x) for x in str(args.mid_eval_steps).split(",") if x.strip())
+
+    def mid_eval_fn(step_idx: int):
+        return eval_student_27b(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+
+    history, mid_evals, saved_mid_steps = train_student_27b(
+        student,
+        exl3_modules,
+        norm_modules,
+        cfg,
+        train_segs,
+        args.steps,
+        seed=args.seed,
+        work_dir=args.work_dir,
+        mid_steps=mid_steps,
+        eval_fn=mid_eval_fn if args.eval else None,
+        eval_steps=eval_steps,
+    )
+    peak = round(torch.cuda.max_memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0.0
+    log(f"training peak VRAM (allocated) {peak} GB")
+
+    trained_params = snapshot_params(exl3_modules, norm_modules)
+    torch.save(trained_params, os.path.join(args.work_dir, "trained_params.pt"))
+
+    after = None
+    gate_res = {"passed": False}
+    selected_params = trained_params
+    alpha_evaluations = []
+    candidate_evaluations = []
+    if args.eval and before is not None:
+
+        def eval_fn():
+            return eval_student_27b(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+
+        def apply_fn(params):
+            apply_params(exl3_modules, norm_modules, params)
+
+        gate_kwargs = {
+            "p99_9_tol": args.p99_9_tol,
+            "domain_regression_tol": args.domain_regression_tol,
+            "require_all_domains_drop": args.require_all_domains_drop,
+            "require_top1_nonregress": args.require_top1_nonregress,
+        }
+        if args.no_alpha_fallback:
+            alphas = (1.0,)
+        else:
+            alphas = tuple(args.alpha_fallback)
+        # Evaluate final step first (full step -> alpha blends); if it fails, fall back to
+        # mid checkpoints actually saved during THIS run (never stale files from a prior run).
+        candidate_sets = [(f"step{args.steps}", trained_params)]
+        for s in sorted(saved_mid_steps, reverse=True):
+            if s >= int(args.steps):
+                continue
+            ckpt_path = os.path.join(args.work_dir, f"trained_params_step{s}.pt")
+            if os.path.exists(ckpt_path):
+                p_mid = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                p_mid.pop("step", None)
+                candidate_sets.append((f"step{s}", p_mid))
+        sel = None
+        fallback_sel = None
+        for ckpt_name, ckpt_params in candidate_sets:
+            log(f"gate candidate: {ckpt_name}", "onq-gate")
+            cur = accept_gate.select_alpha_with_fallback(
+                eval_fn,
+                apply_fn,
+                orig_params,
+                ckpt_params,
+                before,
+                alphas=alphas,
+                gate_kwargs=gate_kwargs,
+                log_fn=lambda m, _c=ckpt_name: log(f"[{_c}] {m}", "onq-gate"),
+            )
+            cur["checkpoint"] = ckpt_name
+            candidate_evaluations.append(
+                {"checkpoint": ckpt_name, "evaluations": cur["evaluations"]}
+            )
+            if fallback_sel is None:
+                fallback_sel = cur
+            if cur.get("passed"):
+                sel = cur
+                break
+        if sel is None:
+            sel = fallback_sel
+        gate_res = sel["gate"]
+        gate_res["selected_checkpoint"] = sel.get("checkpoint")
+        selected_params = sel["selected_params"]
+        after = sel["selected_after"]
+        log(
+            f"accept gate passed={gate_res.get('passed')} checkpoint={sel.get('checkpoint')} "
+            f"alpha={sel['selected_alpha']} "
+            f"mean_rel_drop={gate_res.get('mean_rel_drop')} "
+            f"p99.9={gate_res.get('p99_9_before')}->{gate_res.get('p99_9_after')} "
+            f"top1_delta={gate_res.get('top1_delta')} "
+            f"all_domains_dropped={gate_res.get('checks', {}).get('all_domains_dropped')}"
+        )
+        # persist selected alpha params
+        torch.save(
+            {**selected_params, "alpha": sel["selected_alpha"]},
+            os.path.join(args.work_dir, "trained_params_selected.pt"),
+        )
+        gate_res["selected_alpha"] = sel["selected_alpha"]
+        # Keep per-alpha evaluations at top level: gate_res is also referenced inside each
+        # evaluation entry, so nesting sel["evaluations"] under gate_res creates a cycle.
+        alpha_evaluations = sel["evaluations"]
+
+    exported = False
+    if args.export and args.out_dir and gate_res.get("passed"):
+        out_dir_existed = os.path.exists(args.out_dir)
+        try:
+            export_stock.export_patched_model(
+                args.exl3_dir, args.out_dir, exl3_modules, norm_modules
+            )
+            acct = export_stock.analyze_exl3(args.out_dir)
+            log(
+                f"exported stock EXL3 -> {args.out_dir} resident={acct['resident_gb_excl_mtp_host_embed']} GB"
+            )
+            exported = True
+            # Free the 27B training student before loading the exported model for verification:
+            # keeping both on a 24 GB L4 risks a CUDA OOM that would be misclassified as a bad export.
+            del student, exl3_modules, norm_modules, _svh, _norm
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            # verify stock load on GPU (hard invariant: export is invalid if this fails)
+            ver = export_stock.verify_stock_load(args.out_dir, device="cuda:0")
+            gate_res["stock_load_verify"] = ver
+            log(
+                f"stock load verify ok: forward_ok={ver.get('forward_ok')} "
+                f"recurrent={ver.get('recurrent_dtype')}"
+            )
+        except Exception as e:
+            log(f"ERROR: export/verify failed: {e}")
+            gate_res["stock_load_verify"] = {"error": str(e)}
+            gate_res["passed"] = False
+            exported = False
+            # Never leave a partial/unverified export directory behind; never delete a
+            # pre-existing directory (out_dir_existed guards FileExistsError data loss).
+            if not out_dir_existed:
+                shutil.rmtree(args.out_dir, ignore_errors=True)
+    elif args.export:
+        log("GATE FAILED: not exporting OnQ model; Stage 1 checkpoint retained")
+        apply_params(exl3_modules, norm_modules, orig_params)
+
+    stats = {
+        "config": {**vars(cfg), "alpha_fallback": list(cfg.alpha_fallback)},
+        "args": vars(args),
+        "before": before,
+        "after": after,
+        "mid_evals": mid_evals,
+        "gate": gate_res,
+        "alpha_evaluations": alpha_evaluations,
+        "candidate_evaluations": candidate_evaluations,
+        "exported": exported,
+        "rejected": not exported,
+        "history": history,
+        "peak_vram_alloc_gb": peak,
+        "train_tokens": int(sum(len(s["input_ids"]) for s in train_segs)),
+        "train_masked_tokens": int(sum(int(s["gen_mask"].sum()) for s in train_segs)),
+        "n_rollouts": len(rollout_segs),
+        "rollout_tokens": int(sum(len(s["input_ids"]) for s in rollout_segs)),
+        "eval_tokens": int(sum(len(s["input_ids"]) for s in eval_segs)),
+        "eval_masked_tokens": int(sum(int(s["gen_mask"].sum()) for s in eval_segs)),
+        "sec": round(time.time() - t0, 1),
+    }
+    out_stats = os.path.join(args.work_dir, "onq_stats.json")
+    Path(out_stats).write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    if exported and args.out_dir:
+        Path(args.out_dir, "onq_stats.json").write_text(
+            json.dumps(stats, indent=1), encoding="utf-8"
+        )
+    log(
+        f"done in {time.time() - t0:.0f}s; exported={exported}; peak VRAM {peak} GB; stats {out_stats}"
+    )
+    return stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    from pathlib import Path as _P
+
+    from ..adapters import load_prior
+
+    prior_path = _P(__file__).resolve().parents[1] / "priors" / "qwen3_hybrid.json"
+    rec_prior = {}
+    if prior_path.exists():
+        try:
+            rec_prior = load_prior(prior_path).get("recovery", {})
+        except Exception:
+            rec_prior = {}
+    ap = argparse.ArgumentParser(description="Stabilized frozen-trellis OnQ recovery")
+    ap.add_argument("--hf-dir", required=True)
+    ap.add_argument("--exl3-dir", required=True)
+    ap.add_argument("--work-dir", required=True)
+    ap.add_argument("--out-dir", default=None)
+    ap.add_argument("--calib-train", required=True)
+    ap.add_argument("--calib-eval", required=True)
+    ap.add_argument("--rollout-targets", default=None)
+    ap.add_argument("--steps", type=int, default=80)
+    ap.add_argument("--grad-accum", type=int, default=int(rec_prior.get("grad_accum", 4)))
+    ap.add_argument("--lr-svh", type=float, default=float(rec_prior.get("lr_svh", 2.5e-4)))
+    ap.add_argument("--lr-norm", type=float, default=float(rec_prior.get("lr_norm", 2.5e-5)))
+    ap.add_argument("--warmup-frac", type=float, default=float(rec_prior.get("warmup_frac", 0.08)))
+    ap.add_argument("--grad-clip", type=float, default=float(rec_prior.get("grad_clip", 0.5)))
+    ap.add_argument("--seq-len", type=int, default=int(rec_prior.get("seq_cap", 4096)))
+    ap.add_argument("--teacher-topk", type=int, default=int(rec_prior.get("student_topk", 64)))
+    ap.add_argument("--lm-head-chunk", type=int, default=int(rec_prior.get("lm_head_chunk", 256)))
+    ap.add_argument("--mid-steps", default="48")
+    ap.add_argument("--mid-eval-steps", default="48")
+    ap.add_argument(
+        "--alpha-fallback",
+        type=float,
+        nargs="+",
+        default=list(rec_prior.get("alpha_fallback", [1.0, 0.75, 0.5])),
+    )
+    ap.add_argument("--no-alpha-fallback", action="store_true")
+    rec_gate = rec_prior.get("gate", {}) if isinstance(rec_prior, dict) else {}
+    default_domain_tol = float(rec_gate.get("domain_regression_tol", 0.02))
+    default_all_drop = bool(rec_gate.get("require_all_domains_drop", default_domain_tol <= 0.0))
+    ap.add_argument("--p99-9-tol", type=float, default=float(rec_gate.get("p99_9_tol", 0.02)))
+    ap.add_argument("--domain-regression-tol", type=float, default=default_domain_tol)
+    ap.add_argument("--require-all-domains-drop", action="store_true", default=default_all_drop)
+    ap.add_argument(
+        "--no-require-all-domains-drop", dest="require_all_domains_drop", action="store_false"
+    )
+    ap.add_argument(
+        "--require-top1-nonregress",
+        action="store_true",
+        default=bool(rec_gate.get("top1_must_not_drop", True)),
+    )
+    ap.add_argument(
+        "--no-require-top1-nonregress", dest="require_top1_nonregress", action="store_false"
+    )
+    ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--no-eval", dest="eval", action="store_false", default=True)
+    ap.add_argument("--no-export", dest="export", action="store_false", default=True)
+    args = ap.parse_args(argv)
+    if args.out_dir is None:
+        args.out_dir = os.path.join(args.work_dir, "onq_export")
+    if args.rollout_targets is None:
+        candidates = [
+            os.path.join(args.work_dir, "teacher_rollout_top64.pt"),
+            os.path.join(args.work_dir, "..", "p2_work", "teacher_rollout_top64.pt"),
+        ]
+        found = [c for c in candidates if os.path.exists(c)]
+        if not found:
+            ap.error(
+                "rollout targets not found (expected work_dir/teacher_rollout_top64.pt "
+                "or ../p2_work/teacher_rollout_top64.pt); pass --rollout-targets explicitly"
+            )
+        args.rollout_targets = found[0]
+    stats = run_recovery(args)
+    if not args.export:
+        return 0
+    return 0 if stats.get("exported") else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

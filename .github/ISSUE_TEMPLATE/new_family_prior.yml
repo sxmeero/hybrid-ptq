@@ -1,0 +1,32 @@
+name: New Model Family Prior / Adapter
+description: Propose or submit a new model family adapter and prior JSON (e.g., Nemotron-3.5-Bolt-74B, NemoChonk-95B, Llama-4).
+title: "[Family Prior] "
+labels: ["family-prior"]
+body:
+  - type: input
+    id: model_id
+    attributes:
+      label: Base Hugging Face Model ID
+      placeholder: "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B"
+    validations:
+      required: true
+  - type: input
+    id: architecture
+    attributes:
+      label: Architecture Summary
+      description: Layer count, attention/GDN/Mamba ratio, MoE expert count, special sidecars (e.g. PLE n-gram).
+      placeholder: "Mamba-2 + Attention + LatentMoE"
+    validations:
+      required: true
+  - type: input
+    id: target_vram
+    attributes:
+      label: Target Consumer VRAM Tier(s)
+      placeholder: "12 GB / 16 GB / 24 GB"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Reference Baselines & Notes
+      description: Upstream ExLlamaV3 support status, existing GGUF/EXL3 baselines, and special FP32/FP16 guard tensors.

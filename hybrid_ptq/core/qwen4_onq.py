@@ -1,0 +1,1147 @@
+"""Qwen4-35B-A3B stabilized frozen-trellis OnQ recovery (single L4 24 GB).
+
+The student is HF ``Qwen4ExpForCausalLM`` built from the Qwen4 text config on meta,
+with every EXL3 linear replaced by the same frozen-trellis ``EXL3LinearModule`` used
+by the 27B recovery (trainable ``svh`` + ``suh_mult``), and all RMSNorm / gated norm
+weights replaced by FP32 master trainable norms.  Qwen4 route experts are stored in HF
+as stacked 3-D tensors; they are replaced by ``Qwen4RoutedExpertsEXL3`` holding one
+frozen EXL3 module per expert (gate/up/down) with vectorised top-k routing.  The PLE
+n-gram table is the prepared 8-bit stock sidecar, queried through ExLlamaV3's
+NGramEmbedding in host RAM; PLE key/value projections and norms are trainable via the
+same EXL3/norm wrappers.  Teacher targets are clean Qwen4 unquantized outputs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from . import calibrate, export_stock, fp32_state
+from .onq_trainer import (
+    BalancedSampler,
+    EXL3LinearModule,
+    EXL3SVHFunction,
+    EXL3UnitLayer,
+    RecoverConfig,
+    apply_params,
+    chunked_lm_head_dynamic_kl,
+    cosine_lr,
+    evaluate_domains,
+    make_eval_sets,
+    make_optimizer,
+    slice_segments,
+    snapshot_params,
+)
+
+NGRAM_KEY = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+NGRAM_EOS = 248044
+
+
+def log(msg: str, prefix: str = "onq4") -> None:
+    print(f"[{prefix} {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def hf_to_exl3_key(hf_name: str) -> str:
+    if hf_name.startswith("model."):
+        return "model.language_model." + hf_name[len("model.") :]
+    return hf_name
+
+
+# ---------------------------------------------------------------------------------------------
+# Qwen4 student pieces
+# ---------------------------------------------------------------------------------------------
+
+
+class TrainableRMSNormQ4(nn.Module):
+    """Qwen4 RMSNorm: y = norm(x) * (1 + weight), optional grouped hyper-connection norm."""
+
+    def __init__(self, eps: float, weight: torch.Tensor, group_size: int | None = None):
+        super().__init__()
+        self.eps = float(eps)
+        self.group_size = group_size
+        self.weight = nn.Parameter(weight.detach().float().clone())
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        if self.group_size is not None:
+            xr = xf.reshape(*xf.shape[:-1], -1, int(self.group_size))
+            y = xr * torch.rsqrt(xr.pow(2).mean(-1, keepdim=True) + self.eps)
+            y = y.flatten(-2)
+        else:
+            y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+        y = y * (1.0 + self.weight)
+        return y.type_as(x)
+
+
+class TrainableRMSNormGatedQ4(nn.Module):
+    """Qwen4 GDN gated RMSNorm with configurable gate activation (sigmoid on Qwen4)."""
+
+    def __init__(self, eps: float, weight: torch.Tensor, activation: str = "silu"):
+        super().__init__()
+        self.eps = float(eps)
+        self.activation = str(activation)
+        self.weight = nn.Parameter(weight.detach().float().clone())
+
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        x = hidden_states.float()
+        variance = x.pow(2).mean(-1, keepdim=True)
+        x = x * torch.rsqrt(variance + self.eps)
+        x = self.weight.to(input_dtype) * x.to(input_dtype)
+        gf = gate.float()
+        if self.activation in ("silu", "swish"):
+            g = F.silu(gf)
+        elif self.activation == "sigmoid":
+            g = torch.sigmoid(gf)
+        else:
+            raise ValueError(f"unsupported Qwen4 gate activation {self.activation!r}")
+        x = x * g
+        return x.to(input_dtype)
+
+
+class Qwen4RoutedExpertsEXL3(nn.Module):
+    """Vectorised top-k routed MoE bank backed by per-expert EXL3LinearModule weights."""
+
+    def __init__(
+        self,
+        gates: nn.ModuleList,
+        ups: nn.ModuleList,
+        downs: nn.ModuleList,
+        top_k: int,
+        hidden_size: int,
+        intermediate_size: int,
+        freeze: bool = False,
+    ):
+        super().__init__()
+        self.gates = gates
+        self.ups = ups
+        self.downs = downs
+        self.num_experts = len(gates)
+        self.top_k = int(top_k)
+        self.hidden_size = int(hidden_size)
+        self.intermediate_size = int(intermediate_size)
+        self.freeze = bool(freeze)
+
+    def forward(
+        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+    ) -> torch.Tensor:
+        if self.freeze:
+            with torch.no_grad():
+                return self._forward_impl(hidden_states, top_k_index, top_k_weights)
+        return self._forward_impl(hidden_states, top_k_index, top_k_weights)
+
+    def _forward_impl(
+        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+    ) -> torch.Tensor:
+        T, H = hidden_states.shape
+        flat_e = top_k_index.reshape(-1)
+        flat_w = top_k_weights.reshape(-1)
+        order = torch.argsort(flat_e)
+        counts = torch.bincount(flat_e, minlength=self.num_experts).tolist()
+        token_pos = torch.arange(T, device=hidden_states.device, dtype=torch.long)
+        token_pos = token_pos.unsqueeze(1).expand(T, top_k_index.shape[1]).reshape(-1)
+        final = torch.zeros_like(hidden_states)
+        start = 0
+        for e, c in enumerate(counts):
+            c = int(c)
+            if c <= 0:
+                continue
+            sel = order[start : start + c]
+            start += c
+            tok = token_pos[sel]
+            x = hidden_states[tok]
+            g = self.gates[e](x)
+            u = self.ups[e](x)
+            act = F.silu(g.float()).to(g.dtype) * u
+            y = self.downs[e](act)
+            w = flat_w[sel].unsqueeze(-1).to(y.dtype)
+            final.index_add_(0, tok, (y * w).to(final.dtype))
+        return final
+
+
+class Qwen4NgramEmbeddingEXL3(nn.Module):
+    """HF Qwen4 PLE n-gram lookup backed by the prepared 8-bit ExLlamaV3 sidecar."""
+
+    def __init__(
+        self,
+        ng,
+        context_len: int,
+        eos_token_id: int,
+        heads_per_ngram: int,
+        ngram_size: int,
+        ple_embed_dim: int,
+    ):
+        super().__init__()
+        self.ng = ng
+        self.context_len = int(context_len)
+        self.eos_token_id = int(eos_token_id)
+        self.heads_per_ngram = int(heads_per_ngram)
+        self.ngram_size = int(ngram_size)
+        self.ple_embed_dim = int(ple_embed_dim)
+
+    def forward(self, input_ids: torch.Tensor, cache=None) -> torch.Tensor:
+        if cache is not None:
+            raise NotImplementedError("Qwen4 OnQ trains full segments without KV cache")
+        ids = input_ids.to("cpu", torch.int64).contiguous()
+        pad = ids.new_full((ids.shape[0], self.context_len), self.eos_token_id)
+        hist = torch.cat([pad, ids], dim=1)
+        with torch.no_grad():
+            emb = self.ng.forward(hist, {})
+        return emb.to(input_ids.device)
+
+
+def load_text_exl3_tensors(exl3_dir: str) -> dict:
+    from safetensors.torch import load_file
+
+    tensors = {}
+    for f in sorted(Path(exl3_dir).glob("*.safetensors")):
+        if f.name == "ngram_embedding.safetensors":
+            continue
+        d = load_file(str(f))
+        for k, v in d.items():
+            if k.startswith("model.language_model.") or k == "lm_head" or k.startswith("lm_head."):
+                tensors[k] = v
+        del d
+    return tensors
+
+
+def materialize_nonquant(
+    model: nn.Module, tensors: dict, device: str, embed_device: str = "cpu"
+) -> None:
+    for name, p in list(model.named_parameters()):
+        if p.device.type != "meta":
+            continue
+        key = hf_to_exl3_key(name)
+        if key not in tensors:
+            raise KeyError(f"missing non-quantized tensor {key} for HF param {name}")
+        t = tensors.pop(key)
+        requires_grad = p.requires_grad
+        if "embed_tokens" in name:
+            new_p = nn.Parameter(
+                t.to(dtype=torch.float16, device=embed_device), requires_grad=requires_grad
+            )
+        elif "A_log" in name or "dt_bias" in name:
+            new_p = nn.Parameter(
+                t.to(dtype=torch.float32, device=device), requires_grad=requires_grad
+            )
+        else:
+            new_p = nn.Parameter(
+                t.to(dtype=torch.float16, device=device), requires_grad=requires_grad
+            )
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            parent = model.get_submodule(parent_name)
+        else:
+            parent, attr = model, name
+        parent._parameters[attr] = new_p
+
+
+def build_exl3_ngram(exl3_dir: str, device: str = "cuda:0"):
+    from exllamav3 import Config
+    from exllamav3.modules.ngram_embedding import NGramEmbedding
+
+    cfg = Config.from_directory(exl3_dir)
+    cfg.infer_params.ngram_stream_from_disk = False
+    ng = NGramEmbedding(
+        config=cfg,
+        key=NGRAM_KEY,
+        ngram_size=3,
+        heads_per_ngram=8,
+        ple_embed_dim=2048,
+        eos_token_id=NGRAM_EOS,
+        stream_from_disk=False,
+    )
+    ng.load(torch.device(device))
+    return cfg, ng
+
+
+def build_student_qwen4(
+    hf_dir: str,
+    exl3_dir: str,
+    device: str = "cuda:0",
+    embed_device: str = "cpu",
+    freeze_routed_experts: bool = False,
+):
+    from exllamav3 import Config
+    from exllamav3.modules.quant.exl3 import LinearEXL3 as InnerEXL3
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpForCausalLM,
+        Qwen4ExpTextRMSNorm,
+        Qwen4ExpTextRMSNormGated,
+        Qwen4ExpTextRotaryEmbedding,
+    )
+
+    t0 = time.time()
+    raw_cfg = json.loads((Path(hf_dir) / "config.json").read_text(encoding="utf-8"))
+    tc = raw_cfg.get("text_config", raw_cfg)
+    cfg = Qwen4ExpTextConfig(**tc)
+    with torch.device("meta"):
+        student = Qwen4ExpForCausalLM(cfg)
+    log(
+        f"built meta Qwen4 text model {type(student).__name__}: layers={len(student.model.layers)} "
+        f"hidden={cfg.hidden_size} experts={cfg.num_experts} ple={cfg.ple_layer_ids}"
+    )
+    tensors = load_text_exl3_tensors(exl3_dir)
+    exl3_cfg = Config.from_directory(exl3_dir)
+    log(f"loaded EXL3 text tensors: {len(tensors)} keys ({time.time() - t0:.1f}s)")
+
+    exl3_modules: dict[str, EXL3LinearModule] = {}
+
+    def set_module(name: str, new_mod: nn.Module) -> None:
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            setattr(student.get_submodule(parent_name), attr, new_mod)
+        else:
+            setattr(student, name, new_mod)
+
+    def make_exl3(key: str, _tensors=tensors) -> EXL3LinearModule:
+        suh = _tensors.pop(key + ".suh").to(device)
+        svh = _tensors.pop(key + ".svh").to(device)
+        trellis = _tensors.pop(key + ".trellis").to(device)
+        mcg = _tensors.pop(key + ".mcg", None)
+        mul1 = _tensors.pop(key + ".mul1", None)
+        if mcg is not None:
+            mcg = mcg.to(device)
+        if mul1 is not None:
+            mul1 = mul1.to(device)
+        in_f, out_f = suh.numel(), svh.numel()
+        unit_inner = InnerEXL3(
+            exl3_cfg,
+            in_f,
+            out_f,
+            None,
+            None,
+            None,
+            suh=suh,
+            svh=torch.ones_like(svh),
+            trellis=trellis,
+            mcg=mcg,
+            mul1=mul1,
+            bias=None,
+            out_dtype=torch.half,
+            key=key,
+        )
+        unit_layer = EXL3UnitLayer.from_unit_inner(unit_inner)
+        new_mod = EXL3LinearModule(unit_layer, svh, key)
+        new_mod.suh_mult.data = new_mod.suh_mult.data.to(device)
+        return new_mod
+
+    # 1) Replace all HF nn.Linear that have EXL3 tensors (attention, GDN, QSA indexer,
+    #    shared expert, PLE key/value projections, lm_head).
+    for name, module in list(student.named_modules()):
+        if isinstance(module, nn.Linear):
+            key = hf_to_exl3_key(name)
+            if key + ".trellis" not in tensors:
+                continue
+            new_mod = make_exl3(key)
+            set_module(name, new_mod)
+            exl3_modules[key] = new_mod
+
+    # 2) Replace stacked HF routed experts with per-expert EXL3 bank.
+    for li in range(cfg.num_hidden_layers):
+        gates = nn.ModuleList()
+        ups = nn.ModuleList()
+        downs = nn.ModuleList()
+        base = f"model.language_model.layers.{li}.mlp.experts"
+        for e in range(int(cfg.num_experts)):
+            for kind, lst in (("gate_proj", gates), ("up_proj", ups), ("down_proj", downs)):
+                key = f"{base}.{e}.{kind}"
+                if key + ".trellis" not in tensors:
+                    raise KeyError(f"missing routed expert EXL3 tensor {key}")
+                m = make_exl3(key)
+                lst.append(m)
+                exl3_modules[key] = m
+        student.model.layers[li].mlp.experts = Qwen4RoutedExpertsEXL3(
+            gates,
+            ups,
+            downs,
+            top_k=int(cfg.num_experts_per_tok),
+            hidden_size=int(cfg.hidden_size),
+            intermediate_size=int(cfg.moe_intermediate_size),
+            freeze=freeze_routed_experts,
+        )
+        if (li + 1) % 10 == 0:
+            log(
+                f"routed experts replaced: {li + 1}/{cfg.num_hidden_layers} layers "
+                f"({len(exl3_modules)} EXL3 modules total)"
+            )
+
+    # 3) Replace PLE n-gram embedding parameter with the prepared stock sidecar.
+    ngram_holder = {}
+    for li in range(cfg.num_hidden_layers):
+        ple = getattr(student.model.layers[li], "ple", None)
+        if ple is None:
+            continue
+        old_emb = ple.ple_embedding
+        if not ngram_holder:
+            ncfg, ng = build_exl3_ngram(exl3_dir, device=device)
+            ngram_holder["cfg"] = ncfg
+            ngram_holder["ng"] = ng
+            log(f"loaded prepared 8-bit PLE n-gram sidecar in host RAM: mode={ng.mode}")
+        wrapper = Qwen4NgramEmbeddingEXL3(
+            ngram_holder["ng"],
+            context_len=int(old_emb.context_len),
+            eos_token_id=int(old_emb.eos_token_id),
+            heads_per_ngram=int(old_emb.heads_per_ngram),
+            ngram_size=int(old_emb.ngram_size),
+            ple_embed_dim=int(cfg.ple_embed_dim),
+        )
+        ple.ple_embedding = wrapper
+
+    # 4) Replace all norm modules with FP32-master trainable norms.
+    norm_modules: dict[str, nn.Module] = {}
+    for name, module in list(student.named_modules()):
+        t = type(module)
+        if t is Qwen4ExpTextRMSNorm:
+            key = hf_to_exl3_key(name) + ".weight"
+            if key not in tensors:
+                raise KeyError(f"missing norm tensor {key}")
+            w = tensors.pop(key)
+            new_norm = TrainableRMSNormQ4(
+                getattr(module, "eps", 1e-6), w, getattr(module, "group_size", None)
+            )
+            new_norm.to(device)
+            set_module(name, new_norm)
+            norm_modules[key] = new_norm
+        elif t is Qwen4ExpTextRMSNormGated:
+            key = hf_to_exl3_key(name) + ".weight"
+            if key not in tensors:
+                raise KeyError(f"missing gated norm tensor {key}")
+            w = tensors.pop(key)
+            eps = getattr(module, "variance_epsilon", getattr(module, "eps", 1e-6))
+            new_norm = TrainableRMSNormGatedQ4(eps, w, getattr(module, "activation", "silu"))
+            new_norm.to(device)
+            set_module(name, new_norm)
+            norm_modules[key] = new_norm
+
+    # 5) Materialize remaining frozen FP16/FP32 guards, embeddings and norms-free params.
+    materialize_nonquant(student, tensors, device=device, embed_device=embed_device)
+    rot = Qwen4ExpTextRotaryEmbedding(student.model.config)
+    student.model.rotary_emb = rot.to(device)
+    meta_left = [n for n, p in student.named_parameters() if p.device.type == "meta"]
+    buf_left = [
+        n for n, b in student.named_buffers() if b.device.type == "meta" and b.is_floating_point()
+    ]
+    if meta_left:
+        raise RuntimeError(f"meta parameters left after materialization: {meta_left[:10]}")
+    if buf_left:
+        raise RuntimeError(f"meta buffers left after materialization: {buf_left[:10]}")
+    gdn_info = fp32_state.patch_hf_gdn_fp32(student)
+    student.config.use_cache = False
+    for p in student.parameters():
+        p.requires_grad_(False)
+    svh_params, norm_params = [], []
+    n_routed_frozen = 0
+    for key, m in exl3_modules.items():
+        if freeze_routed_experts and ".mlp.experts." in key:
+            m.svh.requires_grad_(False)
+            m.suh_mult.requires_grad_(False)
+            n_routed_frozen += 1
+            continue
+        m.svh.requires_grad_(True)
+        m.suh_mult.requires_grad_(True)
+        svh_params.extend([m.svh, m.suh_mult])
+    for m in norm_modules.values():
+        m.weight.requires_grad_(True)
+        norm_params.append(m.weight)
+    student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    n_svh = sum(p.numel() for p in svh_params)
+    n_norm = sum(p.numel() for p in norm_params)
+    emb = student.model.embed_tokens.weight
+    log(
+        f"student built in {time.time() - t0:.1f}s: {len(exl3_modules)} EXL3 linears "
+        f"({n_svh} svh+suh_mult params), {len(norm_modules)} norms ({n_norm} params), "
+        f"freeze_routed_experts={freeze_routed_experts} (frozen {n_routed_frozen} routed linears), "
+        f"embed {tuple(emb.shape)} {emb.dtype} on {emb.device}, gdn={gdn_info}; "
+        f"unused tensors left={len([k for k in tensors if k.endswith(('.weight', '.suh', '.svh'))])}"
+    )
+    if ngram_holder:
+        # keep ExLlamaV3 config alive with the ngram wrapper
+        student._ngram_cfg = ngram_holder["cfg"]
+    del tensors
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return student, exl3_modules, norm_modules, svh_params, norm_params
+
+
+def hidden_from_ids_qwen4(student, ids: torch.Tensor, device: str = "cuda:0") -> torch.Tensor:
+    if ids.dim() == 2:
+        ids = ids[0]
+    emb = student.model.embed_tokens
+    x = F.embedding(ids.to(emb.weight.device), emb.weight)
+    x = x.to(device=device, dtype=torch.float16).unsqueeze(0)
+    ids_dev = ids.to(device).unsqueeze(0)
+    out = student.model(inputs_embeds=x, ple_input_ids=ids_dev, use_cache=False)
+    return out.last_hidden_state[0]
+
+
+@torch.no_grad()
+def eval_student_qwen4(student, exl3_modules, eval_segs, device="cuda:0", chunk_size=256):
+    lm_head = exl3_modules["lm_head"]
+    was_training = student.training
+    student.eval()
+
+    def hidden_fn(ids):
+        return hidden_from_ids_qwen4(student, ids, device=device)
+
+    def project_fn(h_chunk):
+        h_scaled = h_chunk * lm_head.suh_mult.to(h_chunk.dtype)
+        return EXL3SVHFunction.apply(h_scaled, lm_head.unit_layer, lm_head.svh)
+
+    eval_sets = make_eval_sets(eval_segs)
+    lm_head.unit_layer.cache_weight(True)
+    try:
+        res = evaluate_domains(hidden_fn, project_fn, eval_sets, chunk_size=chunk_size)
+    finally:
+        lm_head.unit_layer.cache_weight(False)
+        student.train(was_training)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    tot = ok = 0.0
+    for st in res["domains"].values():
+        n = float(st.get("count", 0))
+        tot += n
+        ok += float(st.get("top1", 0.0)) * n
+    res["pooled"]["top1"] = ok / max(tot, 1.0)
+    return res
+
+
+def train_student_qwen4(
+    student,
+    exl3_modules,
+    norm_modules,
+    svh_params,
+    norm_params,
+    cfg: RecoverConfig,
+    train_segs,
+    steps: int,
+    seed: int = 0,
+    log_every: int = 2,
+    work_dir: str | None = None,
+    mid_steps: tuple[int, ...] = (48,),
+    eval_fn: Callable[[int], dict] | None = None,
+    eval_steps: tuple[int, ...] = (),
+) -> tuple[list, dict, list[int]]:
+    lm_head = exl3_modules["lm_head"]
+    has_rollouts = any(str(s.get("domain", "")).startswith("rollout_") for s in train_segs)
+    if has_rollouts:
+        weights = {
+            "prose": 0.10,
+            "code": 0.10,
+            "math": 0.05,
+            "agentic": 0.05,
+            "chat_multi": 0.10,
+            "rollout_agentic": 0.25,
+            "rollout_math": 0.125,
+            "rollout_prose": 0.125,
+        }
+    else:
+        weights = {"prose": 0.25, "code": 0.25, "math": 0.15, "agentic": 0.20, "chat_multi": 0.15}
+    sampler = BalancedSampler(train_segs, weights=weights, seed=seed)
+    opt = make_optimizer(svh_params, norm_params, cfg)
+    student.train()
+    history = []
+    mid_evals = {}
+    saved_mid_steps: list[int] = []
+    mid_steps = set(int(x) for x in mid_steps)
+    eval_steps = set(int(x) for x in eval_steps)
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    t0 = time.time()
+    for step in range(int(steps)):
+        opt.zero_grad(set_to_none=True)
+        for g in opt.param_groups:
+            base = cfg.lr_svh if g.get("name") == "svh" else cfg.lr_norm
+            g["lr"] = cosine_lr(step, steps, base, cfg.warmup_frac)
+        step_loss = step_kl = 0.0
+        step_cnt = 0
+        for _ in range(int(cfg.grad_accum)):
+            seg = sampler.next()
+            ids, idx, logp, tail = seg["input_ids"], seg["idx"], seg["logp"], seg["tail"]
+            gm = seg["gen_mask"]
+            cap = int(cfg.seq_cap)
+            if ids.numel() > cap:
+                ids, idx, logp, tail = ids[:cap], idx[:cap], logp[:cap], tail[:cap]
+                gm = gm[:cap].clone()
+                gm[-1] = False
+            ids = ids.to("cuda:0")
+            hidden = hidden_from_ids_qwen4(student, ids, device="cuda:0")
+            metrics = {}
+            loss = chunked_lm_head_dynamic_kl(
+                hidden,
+                lm_head.unit_layer,
+                lm_head.svh,
+                idx.to("cuda:0"),
+                logp.to("cuda:0"),
+                tail.to("cuda:0"),
+                gm.to("cuda:0"),
+                chunk_size=cfg.lm_head_chunk,
+                student_topk=cfg.student_topk,
+                loss_scale=1.0 / cfg.grad_accum,
+                metrics=metrics,
+                suh_mult=lm_head.suh_mult,
+            )
+            loss.backward()
+            step_loss += metrics["loss_mean"]
+            step_kl += metrics["kl_mean"]
+            step_cnt += metrics["count"]
+            del hidden, loss
+        gn = torch.nn.utils.clip_grad_norm_(
+            [p for p in student.parameters() if p.requires_grad], cfg.grad_clip
+        )
+        opt.step()
+        rec = {
+            "step": step + 1,
+            "loss": step_loss / cfg.grad_accum,
+            "kl": step_kl / cfg.grad_accum,
+            "count": step_cnt,
+            "grad_norm": float(gn.item() if torch.is_tensor(gn) else gn),
+            "lr_svh": opt.param_groups[0]["lr"],
+            "vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2)
+            if torch.cuda.is_available()
+            else 0.0,
+            "sec": round(time.time() - t0, 1),
+        }
+        history.append(rec)
+        if work_dir and (
+            (step + 1) in mid_steps or (eval_fn is not None and (step + 1) in eval_steps)
+        ):
+            path = os.path.join(work_dir, f"trained_params_step{step + 1}.pt")
+            torch.save({**snapshot_params(exl3_modules, norm_modules), "step": step + 1}, path)
+            saved_mid_steps.append(int(step + 1))
+            log(f"saved mid-run checkpoint step {step + 1}: {path}")
+        if work_dir and eval_fn is not None and (step + 1) in eval_steps:
+            res = eval_fn(step + 1)
+            mid_evals[step + 1] = res
+            p = res["pooled"]
+            log(
+                f"mid-eval step {step + 1}: pooled mean={p['mean']:.5f} "
+                f"median={p['median']:.5f} p99.9={p['p99_9']:.5f} max={p['max']:.4f} "
+                f"top1={p.get('top1', 0.0):.4f}"
+            )
+            for d, st in res["domains"].items():
+                log(
+                    f"  mid {step + 1} {d}: mean={st['mean']:.5f} p99.9={st['p99_9']:.5f} "
+                    f"max={st['max']:.4f} top1={st['top1']:.4f}"
+                )
+        if (step + 1) % log_every == 0 or step == 0 or step == steps - 1:
+            log(
+                f"step {rec['step']}/{steps} loss={rec['loss']:.4f} kl={rec['kl']:.4f} "
+                f"grad={rec['grad_norm']:.3f} lr={rec['lr_svh']:.2e} "
+                f"vram={rec['vram_gb']}GB seq_cap={cfg.seq_cap} t={rec['sec']}s"
+            )
+    student.eval()
+    return history, mid_evals, saved_mid_steps
+
+
+def stock_probe_to_file(
+    exl3_dir: str, ids_path: str, out_path: str, device: str = "cuda:0"
+) -> None:
+    """Run stock ExLlamaV3 on Stage-1 EXL3 and save logits for OnQ forward parity."""
+    from exllamav3 import Config, Model
+
+    ids = torch.load(ids_path, map_location="cpu", weights_only=False).long().contiguous()
+    os.environ["EXL3_NGRAM_STREAM"] = "0"
+    cfg = Config.from_directory(str(exl3_dir))
+    cfg.infer_params.ngram_stream_from_disk = False
+    model = Model.from_config(cfg)
+    model.load(device)
+    try:
+        with torch.inference_mode():
+            out = model.forward(
+                ids.unsqueeze(0).to(device),
+                {
+                    "attn_mode": "flash_attn_nc",
+                    "input_ids": ids.unsqueeze(0).to(device),
+                },
+            )
+        if out.dim() == 3:
+            out = out[0]
+        logits = out.detach().float().cpu().contiguous()
+        torch.save({"ids": ids, "logits": logits, "shape": tuple(logits.shape)}, out_path)
+        log(f"stock probe logits saved: shape={tuple(logits.shape)}")
+    finally:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def parity_check_student_qwen4(
+    student,
+    exl3_modules,
+    probe_ids: torch.Tensor,
+    stock_logits: torch.Tensor,
+    work_dir: str | None = None,
+    device: str = "cuda:0",
+    chunk_rows: int = 32,
+    min_top1: float = 0.95,
+    max_abs_tol: float = 5.0,
+    max_logp_mae: float = 0.03,
+) -> dict:
+    """Mandatory 1-segment logit parity between HF student and stock ExLlamaV3 Stage 1."""
+    lm_head = exl3_modules["lm_head"]
+    was_training = student.training
+    student.eval()
+    probe_ids = probe_ids.long().cpu()
+    stock_logits = stock_logits.float()
+    T = int(probe_ids.numel())
+    if tuple(stock_logits.shape) != (T, 248320):
+        raise ValueError(f"stock probe logits shape {tuple(stock_logits.shape)} != ({T}, 248320)")
+    top_agree = 0
+    positions = 0
+    max_abs = 0.0
+    abs_sum = 0.0
+    n_elems = 0
+    logp_mae_sum = 0.0
+    n_gt1 = n_gt2 = n_gt3 = 0
+    with torch.no_grad():
+        hidden = hidden_from_ids_qwen4(student, probe_ids, device=device)
+        for a in range(0, T, chunk_rows):
+            b = min(a + chunk_rows, T)
+            h = hidden[a:b].to(device)
+            x = h * lm_head.suh_mult.to(h.dtype)
+            y = lm_head.unit_layer.forward_unit(x)
+            y = y * lm_head.svh.to(y.dtype)
+            yf = y.float()
+            ref = stock_logits[a:b].to(device).float()
+            diff = (yf - ref).abs()
+            max_abs = max(max_abs, float(diff.max().item()))
+            abs_sum += float(diff.sum().item())
+            n_elems += int(diff.numel())
+            n_gt1 += int((diff > 1.0).sum().item())
+            n_gt2 += int((diff > 2.0).sum().item())
+            n_gt3 += int((diff > 3.0).sum().item())
+            tr = ref.argmax(dim=-1)
+            ty = yf.argmax(dim=-1)
+            top_agree += int((tr == ty).sum().item())
+            positions += int(tr.numel())
+            lpr = torch.log_softmax(ref, dim=-1)
+            lpy = torch.log_softmax(yf, dim=-1)
+            logp_mae_sum += float(
+                (lpy.gather(1, tr[:, None]) - lpr.gather(1, tr[:, None])).abs().sum().item()
+            )
+            del h, x, y, yf, ref, diff, lpr, lpy
+    student.train(was_training)
+    res = {
+        "positions": int(positions),
+        "top1_agree": float(top_agree / max(positions, 1)),
+        "max_abs": float(max_abs),
+        "mean_abs": float(abs_sum / max(n_elems, 1)),
+        "frac_abs_gt_1": float(n_gt1 / max(n_elems, 1)),
+        "frac_abs_gt_2": float(n_gt2 / max(n_elems, 1)),
+        "frac_abs_gt_3": float(n_gt3 / max(n_elems, 1)),
+        "top1_logp_mae": float(logp_mae_sum / max(positions, 1)),
+        "thresholds": {
+            "min_top1": float(min_top1),
+            "max_abs": float(max_abs_tol),
+            "max_logp_mae": float(max_logp_mae),
+        },
+        "passed": bool(
+            top_agree / max(positions, 1) >= float(min_top1)
+            and max_abs <= float(max_abs_tol)
+            and (logp_mae_sum / max(positions, 1)) <= float(max_logp_mae)
+        ),
+    }
+    if work_dir:
+        Path(work_dir, "parity.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+    log(
+        f"forward parity: top1={res['top1_agree']:.4f} max_abs={res['max_abs']:.4f} "
+        f"mean_abs={res['mean_abs']:.5f} frac>1={res['frac_abs_gt_1']:.2e} "
+        f"frac>2={res['frac_abs_gt_2']:.2e} top1_logp_mae={res['top1_logp_mae']:.5f} "
+        f"passed={res['passed']}"
+    )
+    if not res["passed"]:
+        raise RuntimeError(f"Qwen4 OnQ forward parity check failed: {res}")
+    return res
+
+
+def _truncate_eval_segments(eval_segs, seq_cap: int):
+    out = []
+    for s in eval_segs:
+        if len(s["input_ids"]) > seq_cap:
+            s = dict(s)
+            for k in ("input_ids", "idx", "logp", "tail", "gen_mask"):
+                s[k] = s[k][:seq_cap]
+            s["gen_mask"] = s["gen_mask"].clone()
+            s["gen_mask"][-1] = False
+        out.append(s)
+    return out
+
+
+def run_recovery_qwen4(args) -> dict:
+    os.makedirs(args.work_dir, exist_ok=True)
+    if args.export and args.out_dir and os.path.exists(args.out_dir):
+        raise FileExistsError(f"export out_dir already exists: {args.out_dir}")
+    calibrate.set_deterministic(args.seed)
+    train_payload = torch.load(args.calib_train, map_location="cpu", weights_only=False)
+    eval_payload = torch.load(args.calib_eval, map_location="cpu", weights_only=False)
+    train_segs = slice_segments(train_payload)
+    eval_segs = slice_segments(eval_payload)
+    rollout_segs = []
+    if args.rollout_targets and os.path.exists(args.rollout_targets):
+        rollout_segs = slice_segments(
+            torch.load(args.rollout_targets, map_location="cpu", weights_only=False)
+        )
+        train_segs = train_segs + rollout_segs
+    log(
+        f"train segs={len(train_segs)} ({sum(len(s['input_ids']) for s in train_segs)} tok, "
+        f"{sum(int(s['gen_mask'].sum()) for s in train_segs)} masked), rollouts={len(rollout_segs)}, "
+        f"eval segs={len(eval_segs)} ({sum(len(s['input_ids']) for s in eval_segs)} tok)"
+    )
+
+    cfg = RecoverConfig(
+        lr_svh=args.lr_svh,
+        lr_norm=args.lr_norm,
+        grad_accum=args.grad_accum,
+        lm_head_chunk=args.lm_head_chunk,
+        student_topk=args.teacher_topk,
+        teacher_topk=args.teacher_topk,
+        seq_cap=args.seq_len,
+        warmup_frac=args.warmup_frac,
+        grad_clip=args.grad_clip,
+        alpha_fallback=tuple(args.alpha_fallback),
+    )
+    cfg.validate()
+    eval_segs = _truncate_eval_segments(eval_segs, int(cfg.seq_cap))
+    log(
+        f"stabilized config: lr_svh={cfg.lr_svh} lr_norm={cfg.lr_norm} warmup={cfg.warmup_frac} "
+        f"grad_clip={cfg.grad_clip} seq_cap={cfg.seq_cap} steps={args.steps} "
+        f"grad_accum={cfg.grad_accum} alphas={cfg.alpha_fallback} eval_tokens_capped="
+        f"{sum(len(s['input_ids']) for s in eval_segs)}"
+    )
+
+    # Mandatory 1-segment forward parity: stock ExLlamaV3 Stage 1 vs HF EXL3 student.
+    # Run the stock forward in a subprocess so its GPU weights and 20.8 GB PLE n-gram RAM
+    # are fully released before the student is built.
+    probe_tokens = int(getattr(args, "parity_tokens", 256))
+    probe_ids = eval_segs[0]["input_ids"][:probe_tokens].long().cpu().contiguous()
+    if probe_ids.numel() < 8:
+        raise RuntimeError("eval segment too short for OnQ parity probe")
+    probe_ids_path = os.path.join(args.work_dir, "parity_probe_ids.pt")
+    stock_logits_path = os.path.join(args.work_dir, "parity_stock_logits.pt")
+    torch.save(probe_ids, probe_ids_path)
+    log(f"running stock ExLlamaV3 parity probe ({probe_ids.numel()} tokens) in subprocess")
+    subprocess.check_call(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from hybrid_ptq.core.qwen4_onq import stock_probe_to_file; "
+            "stock_probe_to_file(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4])",
+            str(args.exl3_dir),
+            probe_ids_path,
+            stock_logits_path,
+            "cuda:0",
+        ]
+    )
+    stock_probe = torch.load(stock_logits_path, map_location="cpu", weights_only=False)
+    stock_logits = stock_probe["logits"]
+    del stock_probe
+
+    student, exl3_modules, norm_modules, svh_params, norm_params = build_student_qwen4(
+        args.hf_dir,
+        args.exl3_dir,
+        device="cuda:0",
+        embed_device="cpu",
+        freeze_routed_experts=bool(getattr(args, "freeze_routed_experts", False)),
+    )
+    parity_res = parity_check_student_qwen4(
+        student,
+        exl3_modules,
+        probe_ids,
+        stock_logits,
+        work_dir=args.work_dir,
+        device="cuda:0",
+        min_top1=float(getattr(args, "parity_min_top1", 0.95)),
+        max_abs_tol=float(getattr(args, "parity_max_abs", 5.0)),
+        max_logp_mae=float(getattr(args, "parity_max_logp_mae", 0.03)),
+    )
+    del stock_logits
+    log(
+        f"trainable: {sum(p.numel() for p in svh_params)} svh/suh_mult params, "
+        f"{sum(p.numel() for p in norm_params)} norm params"
+    )
+    orig_params = snapshot_params(exl3_modules, norm_modules)
+
+    t0 = time.time()
+    before = None
+    if args.eval:
+        log("evaluating before recovery")
+        before = eval_student_qwen4(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+        p = before["pooled"]
+        log(
+            f"before: pooled mean={p['mean']:.5f} median={p['median']:.5f} "
+            f"p99.9={p['p99_9']:.5f} max={p['max']:.4f} top1={p.get('top1', 0):.4f}"
+        )
+        for d, st in before["domains"].items():
+            log(
+                f"  before {d}: mean={st['mean']:.5f} p99.9={st['p99_9']:.5f} "
+                f"max={st['max']:.4f} top1={st['top1']:.4f}"
+            )
+        Path(args.work_dir, "before_eval.json").write_text(json.dumps(before, indent=1))
+
+    mid_steps = tuple(int(x) for x in str(args.mid_steps).split(",") if x.strip())
+    eval_steps = tuple(int(x) for x in str(args.mid_eval_steps).split(",") if x.strip())
+
+    def mid_eval_fn(step_idx: int):
+        return eval_student_qwen4(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+
+    history, mid_evals, saved_mid_steps = train_student_qwen4(
+        student,
+        exl3_modules,
+        norm_modules,
+        svh_params,
+        norm_params,
+        cfg,
+        train_segs,
+        args.steps,
+        seed=args.seed,
+        work_dir=args.work_dir,
+        mid_steps=mid_steps,
+        eval_fn=mid_eval_fn if args.eval else None,
+        eval_steps=eval_steps,
+    )
+    peak = round(torch.cuda.max_memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0.0
+    log(f"training peak VRAM (allocated) {peak} GB")
+
+    trained_params = snapshot_params(exl3_modules, norm_modules)
+    torch.save(trained_params, os.path.join(args.work_dir, "trained_params.pt"))
+
+    after = None
+    gate_res = {"passed": False}
+    selected_params = trained_params
+    alpha_evaluations = []
+    candidate_evaluations = []
+    if args.eval and before is not None:
+
+        def eval_fn():
+            return eval_student_qwen4(
+                student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk
+            )
+
+        def apply_fn(params):
+            apply_params(exl3_modules, norm_modules, params)
+
+        gate_kwargs = {
+            "p99_9_tol": args.p99_9_tol,
+            "domain_regression_tol": args.domain_regression_tol,
+            "require_all_domains_drop": args.require_all_domains_drop,
+            "require_top1_nonregress": args.require_top1_nonregress,
+        }
+        alphas = (1.0,) if args.no_alpha_fallback else tuple(args.alpha_fallback)
+        candidate_sets = [(f"step{args.steps}", trained_params)]
+        for s in sorted(saved_mid_steps, reverse=True):
+            if s >= int(args.steps):
+                continue
+            ckpt_path = os.path.join(args.work_dir, f"trained_params_step{s}.pt")
+            if os.path.exists(ckpt_path):
+                p_mid = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                p_mid.pop("step", None)
+                candidate_sets.append((f"step{s}", p_mid))
+        sel = None
+        fallback_sel = None
+        from . import accept_gate
+
+        for ckpt_name, ckpt_params in candidate_sets:
+            log(f"gate candidate: {ckpt_name}", "onq-gate")
+            cur = accept_gate.select_alpha_with_fallback(
+                eval_fn,
+                apply_fn,
+                orig_params,
+                ckpt_params,
+                before,
+                alphas=alphas,
+                gate_kwargs=gate_kwargs,
+                log_fn=lambda m, _c=ckpt_name: log(f"[{_c}] {m}", "onq-gate"),
+            )
+            cur["checkpoint"] = ckpt_name
+            candidate_evaluations.append(
+                {"checkpoint": ckpt_name, "evaluations": cur["evaluations"]}
+            )
+            if fallback_sel is None:
+                fallback_sel = cur
+            if cur.get("passed"):
+                sel = cur
+                break
+        if sel is None:
+            sel = fallback_sel
+        gate_res = sel["gate"]
+        gate_res["selected_checkpoint"] = sel.get("checkpoint")
+        selected_params = sel["selected_params"]
+        after = sel["selected_after"]
+        log(
+            f"accept gate passed={gate_res.get('passed')} checkpoint={sel.get('checkpoint')} "
+            f"alpha={sel['selected_alpha']} mean_rel_drop={gate_res.get('mean_rel_drop')} "
+            f"p99.9={gate_res.get('p99_9_before')}->{gate_res.get('p99_9_after')} "
+            f"top1_delta={gate_res.get('top1_delta')} "
+            f"all_domains_dropped={gate_res.get('checks', {}).get('all_domains_dropped')}"
+        )
+        torch.save(
+            {**selected_params, "alpha": sel["selected_alpha"]},
+            os.path.join(args.work_dir, "trained_params_selected.pt"),
+        )
+        gate_res["selected_alpha"] = sel["selected_alpha"]
+        alpha_evaluations = sel["evaluations"]
+
+    exported = False
+    if args.export and args.out_dir and gate_res.get("passed"):
+        out_dir_existed = os.path.exists(args.out_dir)
+        try:
+            export_stock.export_patched_model(
+                args.exl3_dir, args.out_dir, exl3_modules, norm_modules
+            )
+            acct = export_stock.analyze_exl3(args.out_dir)
+            log(
+                f"exported stock EXL3 -> {args.out_dir} resident={acct['resident_gb_excl_mtp_host_embed']} GB"
+            )
+            exported = True
+            # Free student/EXL3 modules and PLE n-gram RAM before loading the exported model.
+            del student, exl3_modules, norm_modules, svh_params, norm_params
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            ver = export_stock.verify_stock_load(
+                args.out_dir, device="cuda:0", expected_recurrent_layers=30
+            )
+            gate_res["stock_load_verify"] = ver
+            log(
+                f"stock load verify ok: forward_ok={ver.get('forward_ok')} "
+                f"recurrent={ver.get('recurrent_dtype')} layers={ver.get('recurrent_state_layers')}"
+            )
+        except Exception as e:
+            log(f"ERROR: export/verify failed: {e}")
+            gate_res["stock_load_verify"] = {"error": str(e)}
+            gate_res["passed"] = False
+            exported = False
+            if not out_dir_existed:
+                shutil.rmtree(args.out_dir, ignore_errors=True)
+    elif args.export:
+        log("GATE FAILED: not exporting OnQ model; Stage 1 checkpoint retained")
+        apply_params(exl3_modules, norm_modules, orig_params)
+
+    stats = {
+        "config": {**vars(cfg), "alpha_fallback": list(cfg.alpha_fallback)},
+        "args": vars(args),
+        "before": before,
+        "after": after,
+        "mid_evals": mid_evals,
+        "gate": gate_res,
+        "alpha_evaluations": alpha_evaluations,
+        "candidate_evaluations": candidate_evaluations,
+        "exported": exported,
+        "rejected": not exported,
+        "history": history,
+        "peak_vram_alloc_gb": peak,
+        "train_tokens": int(sum(len(s["input_ids"]) for s in train_segs)),
+        "train_masked_tokens": int(sum(int(s["gen_mask"].sum()) for s in train_segs)),
+        "n_rollouts": len(rollout_segs),
+        "rollout_tokens": int(sum(len(s["input_ids"]) for s in rollout_segs)),
+        "eval_tokens": int(sum(len(s["input_ids"]) for s in eval_segs)),
+        "eval_masked_tokens": int(sum(int(s["gen_mask"].sum()) for s in eval_segs)),
+        "parity": parity_res,
+        "freeze_routed_experts": bool(getattr(args, "freeze_routed_experts", False)),
+        "sec": round(time.time() - t0, 1),
+    }
+    out_stats = os.path.join(args.work_dir, "onq_stats.json")
+    Path(out_stats).write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    if exported and args.out_dir:
+        Path(args.out_dir, "onq_stats.json").write_text(
+            json.dumps(stats, indent=1), encoding="utf-8"
+        )
+    log(
+        f"done in {time.time() - t0:.0f}s; exported={exported}; peak VRAM {peak} GB; stats {out_stats}"
+    )
+    return stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    from ..adapters import load_prior
+
+    prior_path = Path(__file__).resolve().parents[1] / "priors" / "qwen4_moe.json"
+    rec_prior = {}
+    if prior_path.exists():
+        try:
+            rec_prior = load_prior(prior_path).get("recovery", {})
+        except Exception:
+            rec_prior = {}
+    rec_gate = rec_prior.get("gate", {}) if isinstance(rec_prior, dict) else {}
+    ap = argparse.ArgumentParser(description="Qwen4 stabilized frozen-trellis OnQ recovery")
+    ap.add_argument("--hf-dir", required=True)
+    ap.add_argument("--exl3-dir", required=True)
+    ap.add_argument("--work-dir", required=True)
+    ap.add_argument("--out-dir", default=None)
+    ap.add_argument("--calib-train", required=True)
+    ap.add_argument("--calib-eval", required=True)
+    ap.add_argument("--rollout-targets", default=None)
+    ap.add_argument("--steps", type=int, default=80)
+    ap.add_argument("--grad-accum", type=int, default=int(rec_prior.get("grad_accum", 2)))
+    ap.add_argument("--lr-svh", type=float, default=float(rec_prior.get("lr_svh", 2.5e-4)))
+    ap.add_argument("--lr-norm", type=float, default=float(rec_prior.get("lr_norm", 2.5e-5)))
+    ap.add_argument("--warmup-frac", type=float, default=float(rec_prior.get("warmup_frac", 0.08)))
+    ap.add_argument("--grad-clip", type=float, default=float(rec_prior.get("grad_clip", 0.5)))
+    ap.add_argument("--seq-len", type=int, default=int(rec_prior.get("seq_cap", 2048)))
+    ap.add_argument("--teacher-topk", type=int, default=int(rec_prior.get("student_topk", 64)))
+    ap.add_argument("--lm-head-chunk", type=int, default=int(rec_prior.get("lm_head_chunk", 256)))
+    ap.add_argument("--mid-steps", default="48")
+    ap.add_argument("--mid-eval-steps", default="48")
+    ap.add_argument(
+        "--alpha-fallback",
+        type=float,
+        nargs="+",
+        default=list(rec_prior.get("alpha_fallback", [1.0, 0.75, 0.5])),
+    )
+    ap.add_argument("--no-alpha-fallback", action="store_true")
+    default_domain_tol = float(rec_gate.get("domain_regression_tol", 0.02))
+    default_all_drop = bool(rec_gate.get("require_all_domains_drop", default_domain_tol <= 0.0))
+    ap.add_argument("--p99-9-tol", type=float, default=float(rec_gate.get("p99_9_tol", 0.02)))
+    ap.add_argument("--domain-regression-tol", type=float, default=default_domain_tol)
+    ap.add_argument("--require-all-domains-drop", action="store_true", default=default_all_drop)
+    ap.add_argument(
+        "--no-require-all-domains-drop", dest="require_all_domains_drop", action="store_false"
+    )
+    ap.add_argument(
+        "--require-top1-nonregress",
+        action="store_true",
+        default=bool(rec_gate.get("top1_must_not_drop", True)),
+    )
+    ap.add_argument(
+        "--no-require-top1-nonregress", dest="require_top1_nonregress", action="store_false"
+    )
+    ap.add_argument(
+        "--freeze-routed-experts",
+        action="store_true",
+        default=False,
+        help="freeze routed MoE experts and tune dense trunk/shared/PLE/norms only",
+    )
+    ap.add_argument("--parity-tokens", type=int, default=256)
+    ap.add_argument("--parity-min-top1", type=float, default=0.95)
+    ap.add_argument("--parity-max-abs", type=float, default=5.0)
+    ap.add_argument("--parity-max-logp-mae", type=float, default=0.03)
+    ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--no-eval", dest="eval", action="store_false", default=True)
+    ap.add_argument("--no-export", dest="export", action="store_false", default=True)
+    args = ap.parse_args(argv)
+    if args.out_dir is None:
+        args.out_dir = os.path.join(args.work_dir, "onq_export")
+    stats = run_recovery_qwen4(args)
+    if not args.export:
+        return 0
+    return 0 if stats.get("exported") else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

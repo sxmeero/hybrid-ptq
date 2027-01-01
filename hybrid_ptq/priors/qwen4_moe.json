@@ -1,0 +1,186 @@
+{
+  "family": "qwen4_moe",
+  "model": "Qwen/Qwen4-35B-A3B",
+  "version": 1,
+  "description": "Qwen4-35B-A3B (MoE 256 experts + QSA + PLE n-gram sidecar + 4-stream hyper-connections) prior for the global VRAM DP. Routed experts dominate trunk params and use the analytic EXL3 .suh/.svh overhead (in_features + out_features) * 2 bytes; the 20.48B-param Layer-2 PLE n-gram sidecar is excluded from resident VRAM, trunk BPW and DP. QSA indexer >= 6 bits, shared experts and PLE projections 4-6 bits, routers/hyper-connections/norms FP16 guards, A_log/dt_bias FP32.",
+  "allowed_bits": [
+    2.0,
+    2.5,
+    3.0,
+    3.5,
+    4.0,
+    5.0,
+    6.0,
+    8.0
+  ],
+  "allowed_bits_head": [
+    6.0,
+    8.0
+  ],
+  "allowed_bits_trunk_upgrade": [
+    3.0,
+    3.5,
+    4.0,
+    5.0,
+    6.0,
+    8.0
+  ],
+  "allowed_bits_mid": [
+    2.0,
+    2.5,
+    3.0,
+    3.5,
+    4.0,
+    5.0,
+    6.0,
+    8.0
+  ],
+  "allowed_bits_edge": [
+    2.5,
+    3.0,
+    3.5,
+    4.0,
+    5.0,
+    6.0,
+    8.0
+  ],
+  "edge_layers": 4,
+  "floors": {
+    "head_bits": 6.0,
+    "embed_bits": 16.0,
+    "mtp_bits": 5.0,
+    "vision_bits": 6.0,
+    "edge_min_bits": 2.5,
+    "role_min_bits": {
+      "attn_kv": 4.0,
+      "attn_qo": 2.5,
+      "ssm_in": 2.0,
+      "ssm_gate": 2.5,
+      "ssm_out": 2.5,
+      "moe_expert": 2.0,
+      "moe_shared": 4.0,
+      "qsa_indexer": 6.0,
+      "ple_proj": 4.0
+    },
+    "role_max_bits": {
+      "moe_shared": 6.0,
+      "qsa_indexer": 8.0,
+      "ple_proj": 6.0
+    },
+    "role_allowed_bits": {
+      "moe_shared": [4.0, 5.0, 6.0],
+      "qsa_indexer": [6.0, 8.0],
+      "ple_proj": [4.0, 5.0, 6.0]
+    }
+  },
+  "role_weights": {
+    "vocab_out": 1.0,
+    "attn_kv": 4.0,
+    "attn_qo": 1.8,
+    "ssm_in": 0.9,
+    "ssm_gate": 1.4,
+    "ssm_out": 1.8,
+    "moe_expert": 1.0,
+    "moe_shared": 4.0,
+    "qsa_indexer": 6.0,
+    "ple_proj": 3.0,
+    "mtp": 1.0,
+    "vision": 1.0
+  },
+  "depth_curve": {
+    "note": "Flat depth multiplier for the initial Qwen4 prior; edge layers are protected by allowed_bits_edge/edge_min_bits.",
+    "knots_u": [0.0, 1.0],
+    "mult": [1.0, 1.0]
+  },
+  "proxy_error_prior": {
+    "ref_bits": 2.5,
+    "decay_gamma": 2.0,
+    "note": "Prior role proxy errors; Phase 4B uses deterministic clean teacher-forced Hessians and no measured MoE proxy calibration.",
+    "base_per_role": {
+      "vocab_out": 0.0002,
+      "attn_kv": 0.008,
+      "attn_qo": 0.008,
+      "ssm_in": 0.0068,
+      "ssm_gate": 0.0033,
+      "ssm_out": 0.0159,
+      "moe_expert": 0.025,
+      "moe_shared": 0.020,
+      "qsa_indexer": 0.010,
+      "ple_proj": 0.012,
+      "mtp": 0.005,
+      "vision": 0.005
+    }
+  },
+  "kappa_knots": [
+    [0, 0.0],
+    [40, 0.0]
+  ],
+  "q": 1.00045,
+  "params_weight_power": 1.0,
+  "params_weight_note": "Proxy error is multiplied by tensor param count so the global DP minimizes total weight-error contribution; this prevents tiny protected projections from absorbing bits while huge routed experts are starved.",
+  "family_calibration": false,
+  "byte_model": {
+    "overhead_mode": "analytic_suh_svh",
+    "marker_bytes_per_tensor": 4,
+    "include_nonquant_guards": true,
+    "embed_host": true,
+    "note": "EXL3 overhead per quantized linear is analytically (in_features + out_features) * 2 bytes (.suh/.svh fp16) plus a 4-byte codebook marker; never flat 165 KB/tensor (which overcounts 30,720 routed experts by +4.9 GB). Non-quantized FP16/FP32 trunk guards are accounted from the adapter shapes. The PLE n-gram sidecar is excluded (0 B resident VRAM)."
+  },
+  "fp32_guards": {
+    "A_log": "fp32",
+    "dt_bias": "fp32",
+    "conv1d": "fp16",
+    "ssm_norm": "fp16",
+    "norms": "fp16",
+    "routers": "fp16",
+    "hyper_connections": "fp16"
+  },
+  "runtime": {
+    "gdn_recurrent_dtype": "fp32",
+    "recurrent_dtype": "torch.float",
+    "kv_cache": {
+      "attention_only": true,
+      "allowed": ["fp16", "q8", "q4"],
+      "eval_default": "fp16",
+      "speed_eval": ["q8", "q4"]
+    },
+    "ngram_sidecar": {
+      "layer_ids": [2],
+      "bits": 8,
+      "params": 20480458752,
+      "approx_gb": 20.8,
+      "resident_bytes": 0,
+      "excluded_from": ["resident_vram", "trunk_bpw", "global_dp"],
+      "eval_modes": ["ngram_ram=true", "disk_streamed"]
+    }
+  },
+  "deterministic": {
+    "seed": 1234,
+    "teacher_top1_min": 0.95,
+    "teacher_logp_mae_max": 0.015,
+    "cudnn_deterministic": true,
+    "allow_tf32": false,
+    "calibration_row_tokens": 2048,
+    "moe_calibration": "unweighted per-expert H_in (no g^2 routing weighting), clean teacher-forced BF16 activations (never quantized X_q)"
+  },
+  "recovery": {
+    "lr_svh": 0.00025,
+    "lr_svh_range": [0.0002, 0.0003],
+    "lr_norm": 0.000025,
+    "warmup_frac": 0.08,
+    "grad_clip": 0.5,
+    "grad_accum": 2,
+    "seq_cap": 2048,
+    "lm_head_chunk": 256,
+    "student_topk": 64,
+    "alpha_fallback": [1.0, 0.75, 0.5],
+    "gate": {
+      "mean_must_drop": true,
+      "p99_9_tol": 0.02,
+      "top1_must_not_drop": true,
+      "domain_regression_tol": 0.02,
+      "require_all_domains_drop": false
+    }
+  },
+  "compile_notes": "Phase 4B: analytic EXL3 overhead + nonquant guard accounting; routed experts allowed 2.0-8.0 with edge >=2.5; QSA indexer locked 6/8; shared experts and PLE key/value projections locked 4-6; attention kv >=4; head >=6; MTP 5-bit (-mb 5); vision 6-bit (-vb 6); host BF16 embed (-eb 16); PLE ngram 8-bit sidecar excluded from resident/DP."
+}

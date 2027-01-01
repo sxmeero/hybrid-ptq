@@ -1,0 +1,372 @@
+"""Stock EXL3 export: fold suh_mult -> .suh, patch svh/norms, verify stock load + accounting.
+
+All exported tensors use stock ExLlamaV3 (v1.7.6) ``mul1`` EXL3 keys (.trellis/.suh/.svh/.mcg/
+.mul1).  Zero custom kernels or custom tensor names.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import shutil
+from pathlib import Path
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+
+DTYPE_BYTES = {
+    "F16": 2,
+    "BF16": 2,
+    "F32": 4,
+    "I16": 2,
+    "I32": 4,
+    "U8": 1,
+    "U16": 2,
+    "U32": 4,
+    "I64": 8,
+}
+EXL3_SUFFIXES = (".trellis", ".suh", ".svh", ".mcg", ".mul1")
+# Stock ExLlamaV3 v1.7.6 n-gram/PLE metadata suffixes (conversion/ngram.py).
+STOCK_PLE_SUFFIXES = (
+    ".signs",
+    ".head_bias",
+    ".head_offsets",
+    ".head_vocab_sizes",
+    ".ngram_heads_offsets",
+    ".ngram_heads_vocab_sizes",
+    ".layer_multipliers",
+)
+STOCK_TENSOR_SUFFIXES = (
+    set(EXL3_SUFFIXES)
+    | {
+        ".weight",
+        ".bias",
+        ".scales",
+        ".scale",
+        ".A_log",
+        ".dt_bias",
+    }
+    | set(STOCK_PLE_SUFFIXES)
+)
+
+
+def is_stock_tensor_key(key: str) -> bool:
+    if key.endswith("_state") or "custom" in key.lower() or key.endswith(".h"):
+        return False
+    return any(key.endswith(s) for s in STOCK_TENSOR_SUFFIXES)
+
+
+def group_of(key: str) -> str:
+    if key.startswith("model.visual.") or key.startswith("visual."):
+        return "vision"
+    if key.startswith("mtp.") or key.startswith("model.mtp."):
+        return "mtp"
+    if key.startswith("lm_head"):
+        return "lm_head"
+    if "embed_tokens" in key:
+        return "embed"
+    if ".ple_embedding." in key and (
+        ".ngram_embedding" in key
+        or ".ngram_heads_" in key
+        or ".head_offsets" in key
+        or ".head_vocab_sizes" in key
+        or ".head_bias" in key
+        or key.endswith("layer_multipliers")
+    ):
+        return "ngram_sidecar"
+    return "text_trunk"
+
+
+def analyze_exl3(model_dir: str | Path) -> dict:
+    """Exact EXL3 safetensors accounting (text file, resident VRAM excl host embed, BPW)."""
+    model_dir = str(model_dir)
+    files = sorted(glob.glob(os.path.join(model_dir, "*.safetensors")))
+    by_group = {
+        k: {"bytes": 0, "params": 0}
+        for k in ("text_trunk", "embed", "lm_head", "mtp", "vision", "ngram_sidecar")
+    }
+    file_meta = []
+    exl3_bases: dict[str, dict[str, tuple[str, int]]] = {}
+    n_tensors = 0
+    for f in files:
+        metas = []
+        with safe_open(f, framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                sl = sf.get_slice(k)
+                dt = sl.get_dtype()
+                n = 1
+                for x in sl.get_shape():
+                    n *= int(x)
+                metas.append((k, dt, n))
+                if k.endswith(EXL3_SUFFIXES):
+                    base, part = k.rsplit(".", 1)
+                    exl3_bases.setdefault(base, {})[part] = (dt, n)
+        n_tensors += len(metas)
+        file_meta.append((f, metas))
+    counted = set()
+    for _f, metas in file_meta:
+        for k, dt, n in metas:
+            if k.endswith(EXL3_SUFFIXES):
+                base = k.rsplit(".", 1)[0]
+                if base in counted:
+                    continue
+                counted.add(base)
+                parts = exl3_bases[base]
+                params = parts.get("suh", (None, 0))[1] * parts.get("svh", (None, 0))[1]
+                total_b = sum(DTYPE_BYTES.get(dt2, 1) * n2 for dt2, n2 in parts.values())
+                g = group_of(base)
+                by_group[g]["bytes"] += total_b
+                by_group[g]["params"] += params
+            else:
+                g = group_of(k)
+                by_group[g]["bytes"] += DTYPE_BYTES.get(dt, 1) * n
+                by_group[g]["params"] += n
+    text_bytes_excl_mtp = (
+        by_group["text_trunk"]["bytes"] + by_group["embed"]["bytes"] + by_group["lm_head"]["bytes"]
+    )
+    text_bytes_incl_mtp = text_bytes_excl_mtp + by_group["mtp"]["bytes"]
+    text_params_excl_mtp = (
+        by_group["text_trunk"]["params"]
+        + by_group["embed"]["params"]
+        + by_group["lm_head"]["params"]
+    )
+    text_params_incl_mtp = text_params_excl_mtp + by_group["mtp"]["params"]
+    nonembed_params = by_group["text_trunk"]["params"] + by_group["lm_head"]["params"]
+    resident_bytes = text_bytes_excl_mtp - by_group["embed"]["bytes"]
+    ngram_bytes = by_group["ngram_sidecar"]["bytes"]
+    return {
+        "model_dir": model_dir,
+        "n_safetensors": len(files),
+        "n_tensors": n_tensors,
+        "bytes_by_group": {k: v["bytes"] for k, v in by_group.items()},
+        "params_by_group": {k: v["params"] for k, v in by_group.items()},
+        "text_file_gb_excl_mtp": round(text_bytes_excl_mtp / 1e9, 4),
+        "text_file_gb_incl_mtp": round(text_bytes_incl_mtp / 1e9, 4),
+        "text_file_gb_incl_vision": round(
+            (sum(v["bytes"] for v in by_group.values()) - ngram_bytes) / 1e9, 4
+        ),
+        "ngram_sidecar_gb_excluded": round(ngram_bytes / 1e9, 4),
+        "all_files_gb_incl_ngram_sidecar": round(
+            sum(v["bytes"] for v in by_group.values()) / 1e9, 4
+        ),
+        "resident_gb_excl_mtp_host_embed": round(resident_bytes / 1e9, 4),
+        "text_params_excl_mtp": text_params_excl_mtp,
+        "text_params_incl_mtp": text_params_incl_mtp,
+        "nonembed_params": nonembed_params,
+        "bpw_text_excl_mtp": round(8.0 * text_bytes_excl_mtp / max(text_params_excl_mtp, 1), 4),
+        "bpw_text_incl_mtp": round(8.0 * text_bytes_incl_mtp / max(text_params_incl_mtp, 1), 4),
+        "bpw_nonembed_excl_mtp": round(8.0 * resident_bytes / max(nonembed_params, 1), 4),
+        "bpw_all_host_embed_zero_excl_mtp": round(
+            8.0 * (text_bytes_excl_mtp - by_group["embed"]["bytes"]) / max(text_params_excl_mtp, 1),
+            4,
+        ),
+    }
+
+
+def fold_suh(suh: torch.Tensor, suh_mult: torch.Tensor) -> torch.Tensor:
+    """Fold the 2-sided FP32 suh_mult into saved .suh (stock EXL3 has only one suh vector)."""
+    return (suh.float() * suh_mult.detach().float().cpu()).to(suh.dtype).contiguous()
+
+
+def export_patched_model(
+    src_dir: str | Path, out_dir: str | Path, exl3_modules: dict, norm_modules: dict
+) -> int:
+    """Copy EXL3 model and patch svh, fold suh_mult into suh, patch norms (in place on copy).
+
+    Files that contain no trainable/patched tensors (notably the 20.8 GB Qwen4 PLE
+    n-gram sidecar) are hardlinked/copied without being read into host RAM.
+    """
+    src_dir = str(src_dir)
+    out_dir = str(out_dir)
+    if os.path.exists(out_dir):
+        raise FileExistsError(f"export out_dir exists: {out_dir}")
+    os.makedirs(out_dir)
+    target_keys = set()
+    for key in exl3_modules:
+        target_keys.add(key + ".svh")
+        target_keys.add(key + ".suh")
+    target_keys.update(norm_modules.keys())
+    patched = 0
+    for name in sorted(os.listdir(src_dir)):
+        s = os.path.join(src_dir, name)
+        dpath = os.path.join(out_dir, name)
+        if os.path.isdir(s):
+            shutil.copytree(s, dpath)
+            continue
+        if not name.endswith(".safetensors"):
+            shutil.copy2(s, dpath)
+            continue
+        with safe_open(s, framework="pt", device="cpu") as sf:
+            keys = set(sf.keys())
+        if not (keys & target_keys):
+            try:
+                os.link(s, dpath)
+            except OSError:
+                shutil.copy2(s, dpath)
+            continue
+        shutil.copy2(s, dpath)
+        d = load_file(dpath)
+        changed = False
+        for key, mod in exl3_modules.items():
+            sk = key + ".svh"
+            if sk in d:
+                orig_dtype = d[sk].dtype
+                d[sk] = mod.svh.detach().float().to(orig_dtype).cpu().contiguous()
+                changed = True
+                patched += 1
+            suk = key + ".suh"
+            if suk in d and hasattr(mod, "suh_mult"):
+                orig_dtype = d[suk].dtype
+                d[suk] = fold_suh(d[suk], mod.suh_mult)
+                changed = True
+                patched += 1
+        for key, mod in norm_modules.items():
+            if key in d:
+                orig_dtype = d[key].dtype
+                d[key] = mod.weight.detach().float().to(orig_dtype).cpu().contiguous()
+                changed = True
+                patched += 1
+        if changed:
+            save_file(d, dpath)
+        del d
+    return patched
+
+
+def verify_stock_load(
+    model_dir: str | Path,
+    device: str = "cuda:0",
+    test_forward: bool = True,
+    expected_recurrent_layers: int | None = None,
+) -> dict:
+    """Load exported model with stock ExLlamaV3; verify stock keys and FP32 GDN state."""
+    from exllamav3 import Config, Model
+
+    from . import fp32_state
+
+    model_dir = str(model_dir)
+    # Stock EXL3 tensor suffixes only: no custom tensors / custom kernel artifacts.
+    files = sorted(glob.glob(os.path.join(model_dir, "*.safetensors")))
+    custom = []
+    for f in files:
+        with safe_open(f, framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                if not is_stock_tensor_key(k):
+                    custom.append(k)
+    if custom:
+        raise AssertionError(f"non-stock tensor keys found in export: {custom[:5]}")
+    config = Config.from_directory(model_dir)
+    model = Model.from_config(config)
+    cache = None
+    if test_forward:
+        from exllamav3 import Cache
+
+        cache = Cache(
+            model, max_num_tokens=256, max_batch_size=1, **fp32_state.exllamav3_cache_kwargs()
+        )
+    model.load(device)
+    info = {
+        "model_dir": model_dir,
+        "exllamav3_version": _get_exllamav3_version(),
+        "n_files": len(files),
+        "custom_keys": custom,
+        "recurrent_dtype": None,
+    }
+    if test_forward:
+        from transformers import AutoTokenizer
+
+        try:
+            tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+        except Exception:
+            tok = AutoTokenizer.from_pretrained(model_dir)
+        ids = tok("The quick brown fox jumps over", return_tensors="pt")["input_ids"].to(device)
+        with torch.inference_mode():
+            state = cache.get_new_state()
+        try:
+            with torch.no_grad():
+                out = model.forward(
+                    ids,
+                    {
+                        "attn_mode": "flash_attn",
+                        "cache": cache,
+                        "batch_shape": (1, 256),
+                        "past_len": 0,
+                        "recurrent_states": [state],
+                    },
+                )
+        finally:
+            with torch.inference_mode():
+                cache.release_state(state)
+        if out is None or not torch.isfinite(out.float()).all().item():
+            raise AssertionError("stock load forward produced non-finite output")
+        rec_dtypes = fp32_state.assert_exllamav3_cache_fp32(cache, context=model_dir)
+        uniq = sorted(set(rec_dtypes.values()))
+        if uniq != ["torch.float32"]:
+            raise AssertionError(f"stock load recurrent_state dtypes {uniq} != torch.float32")
+        info["recurrent_dtype"] = "torch.float32"
+        info["recurrent_state_layers"] = len(rec_dtypes)
+        if expected_recurrent_layers is not None:
+            if len(rec_dtypes) != int(expected_recurrent_layers):
+                raise AssertionError(
+                    f"stock load recurrent layers {len(rec_dtypes)} != expected {expected_recurrent_layers}"
+                )
+            info["recurrent_state_layers_expected"] = int(expected_recurrent_layers)
+        if out.dim() == 3:
+            info["forward_smoke_top1"] = int(out[0, -1].argmax().item())
+            info["forward_ok"] = True
+    del model
+    return info
+
+
+def _get_exllamav3_version() -> str | None:
+    try:
+        from importlib.metadata import version
+
+        return version("exllamav3")
+    except Exception:
+        try:
+            import exllamav3
+            from exllamav3 import version as vmod
+
+            return getattr(vmod, "__version__", None) or getattr(
+                exllamav3, "__version__", "unknown"
+            )
+        except Exception:
+            return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--resident-cap-gb", type=float, default=None)
+    ap.add_argument("--expected-recurrent-layers", type=int, default=None)
+    args = ap.parse_args(argv)
+    res = analyze_exl3(args.model_dir)
+    if args.resident_cap_gb is not None:
+        res["resident_cap_gb"] = float(args.resident_cap_gb)
+        res["resident_cap_ok"] = bool(
+            res["resident_gb_excl_mtp_host_embed"] <= args.resident_cap_gb + 1e-9
+        )
+    if args.verify:
+        res["verify"] = verify_stock_load(
+            args.model_dir,
+            device=args.device,
+            expected_recurrent_layers=args.expected_recurrent_layers,
+        )
+    print(json.dumps(res, indent=1))
+    if args.out:
+        Path(args.out).write_text(json.dumps(res, indent=1), encoding="utf-8")
+    if args.resident_cap_gb is not None and not res["resident_cap_ok"]:
+        raise SystemExit(
+            f"resident {res['resident_gb_excl_mtp_host_embed']} GB > cap {args.resident_cap_gb}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

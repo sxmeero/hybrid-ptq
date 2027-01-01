@@ -1,0 +1,36 @@
+{
+ "model_dir": "<work>/models/exl3_qwen4_35b_a3b_2.5_p1_onq",
+ "n_safetensors": 5,
+ "n_tensors": 128810,
+ "bytes_by_group": {
+  "text_trunk": 11415756568,
+  "embed": 1017118720,
+  "lm_head": 381920260,
+  "mtp": 558820136,
+  "vision": 559509904,
+  "ngram_sidecar": 20800470296
+ },
+ "params_by_group": {
+  "text_trunk": 34020488320,
+  "embed": 508559360,
+  "lm_head": 508559360,
+  "mtp": 858624768,
+  "vision": 557147264,
+  "ngram_sidecar": 2083
+ },
+ "text_file_gb_excl_mtp": 12.8148,
+ "text_file_gb_incl_mtp": 13.3736,
+ "text_file_gb_incl_vision": 13.9331,
+ "ngram_sidecar_gb_excluded": 20.8005,
+ "all_files_gb_incl_ngram_sidecar": 34.7336,
+ "resident_gb_excl_mtp_host_embed": 11.7977,
+ "text_params_excl_mtp": 35037607040,
+ "text_params_incl_mtp": 35896231808,
+ "nonembed_params": 34529047680,
+ "bpw_text_excl_mtp": 2.926,
+ "bpw_text_incl_mtp": 2.9805,
+ "bpw_nonembed_excl_mtp": 2.7334,
+ "bpw_all_host_embed_zero_excl_mtp": 2.6937,
+ "resident_cap_gb": 11.8,
+ "resident_cap_ok": true
+}

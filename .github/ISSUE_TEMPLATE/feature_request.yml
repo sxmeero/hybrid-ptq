@@ -1,0 +1,19 @@
+name: Feature / Research Proposal
+description: Propose a kernel speedup, allocator improvement, or recovery research track.
+title: "[Feature] "
+labels: ["research"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem & Motivation
+      description: What bottleneck or quality gap does this address? Check docs/DEAD_ENDS.md first.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design & Verification Plan
+      description: How will you verify stock ExLlamaV3 compatibility and equal-byte KLD/task impact?
+    validations:
+      required: true

@@ -1,0 +1,829 @@
+"""Qwen4-35B-A3B stock ExLlamaV3 v1.7.6 preparation, clean Hessian capture, and conversion.
+
+Pipeline:
+  1. prepare-ngram: quantize the Layer-2 PLE n-gram sidecar at 8-bit (mul1 trellis,
+     ~20.8 GB, 0 B GPU VRAM) into ``out_dir/ngram_embedding.safetensors``.
+  2. capture-hessians: deterministic teacher-forced Hessian capture with 2K-token rows.
+     Every module is loaded unquantized, Hessians are accumulated with the stock
+     all-expert calibration path (unweighted per-expert H_in; no routing-weight g^2),
+     and the hidden state advances through the unquantized teacher (never quantized X_q).
+     Routed expert gate/up inputs are identical across experts under all-expert
+     calibration, so one shared per-layer H is stored; every routed expert down
+     projection gets its own per-expert H_in.  Hessians are stored compactly (packed
+     upper triangle) in ``hessian_dir`` and served to ExLlamaV3 through a patched
+     ``get_H_data`` so conversion performs no calibration forward passes.
+  3. convert: run stock ExLlamaV3 v1.7.6 convert_model with the DP recipe, ``-ngb 8``,
+     ``-hb >=6``, ``-eb 16``, ``-mb 5``, ``-vb 6``, ``mul1``.  The dump-stock v1.7.6
+     Qwen4 builder does not pass ``qmap`` to its PLE key/value projections; we inject
+     ``qmap='block.ple'`` only at model-construction time so those two stock Linear
+     modules are quantized to EXL3 tensors (stock runtime loads them unchanged).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import gc
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+import torch
+
+from .export_stock import analyze_exl3
+
+EXPECTED_EXLLAMAV3 = "1.7.6"
+
+
+def log(msg: str, prefix: str = "qwen4") -> None:
+    print(f"[{prefix} {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+@contextlib.contextmanager
+def qwen4_ple_quant_patch():
+    """Inject qmap into Qwen4's PLE key/value projections during conversion/capture.
+
+    ExLlamaV3 v1.7.6 constructs PLELayer without qmap, leaving the two projections in
+    FP16.  Setting qmap makes them budgeted/quantized stock EXL3 linears; no tensor key,
+    kernel, or runtime loader change is introduced (stock Linear.load loads EXL3).
+    """
+    import exllamav3.architecture.qwen4_exp as q4
+
+    orig_ple = q4.PLELayer
+
+    class PatchedPLELayer(orig_ple):
+        def __init__(self, *args, **kwargs):
+            if kwargs.get("qmap") is None and len(args) < 15:
+                kwargs["qmap"] = "block.ple"
+            super().__init__(*args, **kwargs)
+
+    q4.PLELayer = PatchedPLELayer
+    try:
+        yield
+    finally:
+        q4.PLELayer = orig_ple
+
+
+def validate_qwen4_convert_args(
+    bits: float,
+    head_bits: float,
+    mtp_bits: float,
+    embed_bits: float,
+    vision_bits: float,
+    ngram_bits: int,
+    codebook: str = "mul1",
+) -> None:
+    if codebook != "mul1":
+        raise ValueError(f"only stock mul1 codebook allowed, got {codebook!r}")
+    if float(head_bits) < 6.0 - 1e-9:
+        raise ValueError(f"lm_head floor violated: -hb {head_bits} < 6")
+    if abs(float(embed_bits) - 16.0) > 1e-9:
+        raise ValueError(f"embed must be host BF16 (-eb 16), got {embed_bits}")
+    if float(mtp_bits) < 5.0 - 1e-9:
+        raise ValueError(f"MTP floor violated: -mb {mtp_bits} < 5")
+    if abs(float(vision_bits) - 6.0) > 1e-9:
+        raise ValueError(f"vision must be 6-bit offloaded (-vb 6), got {vision_bits}")
+    if int(ngram_bits) != 8:
+        raise ValueError(f"PLE n-gram sidecar must be -ngb 8, got {ngram_bits}")
+    if float(bits) <= 0:
+        raise ValueError(f"invalid trunk bits {bits}")
+
+
+def _ngram_file_ok(path: Path, expected_prefix: str) -> bool:
+    if not path.exists() or path.stat().st_size < 1024:
+        return False
+    try:
+        import struct
+
+        with open(path, "rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen))
+        md = hdr.get("__metadata__", {})
+        if md.get("format") != "exl3_ngram_trellis" or int(md.get("K", 0)) != 8:
+            return False
+        keys = set(hdr.keys())
+        return (f"{expected_prefix}.trellis" in keys) or (
+            f"{expected_prefix}.shard_0.trellis" in keys
+        )
+    except Exception:
+        return False
+
+
+def prepare_ngram_file(
+    hf_dir: str, out_dir: str, ngram_bits: int = 8, device: int = 0, force: bool = False
+) -> str:
+    """Quantize the PLE n-gram sidecar at 8-bit into out_dir/ngram_embedding.safetensors."""
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = Path(out_dir) / "ngram_embedding.safetensors"
+    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    if not force and _ngram_file_ok(out_path, prefix):
+        log(f"reusing existing n-gram sidecar {out_path} ({out_path.stat().st_size / 1e9:.2f} GB)")
+        return str(out_path)
+    if force and out_path.exists():
+        out_path.unlink()
+
+    from exllamav3 import Config, Model
+    from exllamav3.conversion.ngram import prepare_ngram_table_for_conversion
+
+    t0 = time.time()
+    config = Config.from_directory(hf_dir)
+    model = Model.from_config(config)
+    ngram_modules = []
+    from exllamav3.modules.ngram_embedding import NGramEmbedding
+
+    for mod in model.modules:
+        for m in mod:
+            if isinstance(m, NGramEmbedding):
+                ngram_modules.append(m.key)
+    if not ngram_modules:
+        raise RuntimeError(f"no NGramEmbedding module found in {hf_dir}")
+    log(f"quantizing PLE n-gram table {ngram_modules} at K={ngram_bits} -> {out_path}")
+    args = {
+        "out_dir": out_dir,
+        "ngram_bits": int(ngram_bits),
+        "ngram_file": None,
+        "devices": str(int(device)),
+        "bits": 2.5,
+    }
+    prepare_ngram_table_for_conversion(args, config, model)
+    if not _ngram_file_ok(out_path, prefix):
+        raise RuntimeError(f"n-gram quantization did not produce expected table at {out_path}")
+    log(f"n-gram sidecar ready: {out_path.stat().st_size / 1e9:.2f} GB in {time.time() - t0:.0f}s")
+    return str(out_path)
+
+
+def _store_hessians_for_module(
+    store_dir: Path, step: int, module, capture_H: dict, linear_keys: list[str]
+) -> dict | None:
+    from exllamav3.modules import Linear
+
+    linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.qmap in capture_H]
+    if not linears:
+        return None
+    qmaps = {}
+    lin_to_qmap: dict[str, str] = {}
+    for lin in linears:
+        qm = lin.qmap
+        lin_to_qmap[lin.key] = qm
+        if qm in qmaps:
+            continue
+        hd = capture_H[qm]
+        h = hd["H"]
+        inf_nan = hd.get("inf_nan")
+        if h is None:
+            raise RuntimeError(f"{module.key}: missing Hessian tensor for qmap {qm}")
+        if h.is_meta:
+            raise RuntimeError(f"{module.key}: meta Hessian for qmap {qm}")
+        if inf_nan is not None and int(inf_nan[0].item()) + int(inf_nan[1].item()) > 0:
+            raise RuntimeError(
+                f"{module.key}: non-finite values in Hessian qmap={qm} ({inf_nan.tolist()})"
+            )
+        if hd.get("packed", False):
+            qmaps[qm] = {
+                "H_packed": h.detach().float().cpu().contiguous(),
+                "n": int(hd["n"]),
+                "count": int(hd.get("count", 0)),
+                "first_key": str(hd.get("first_key", "")),
+                "packed": True,
+            }
+        else:
+            qmaps[qm] = {
+                "H": h.detach().float().cpu().contiguous(),
+                "n": int(hd["n"]),
+                "count": int(hd.get("count", 0)),
+                "first_key": str(hd.get("first_key", "")),
+                "packed": False,
+            }
+        if (
+            not torch.isfinite(qmaps[qm]["H_packed" if hd.get("packed", False) else "H"])
+            .all()
+            .item()
+        ):
+            raise RuntimeError(f"{module.key}: non-finite Hessian qmap={qm}")
+    fname = f"hess_{step:03d}.pt"
+    payload = {
+        "step": int(step),
+        "module_key": module.key,
+        "qmaps": qmaps,
+        "linear_to_qmap": lin_to_qmap,
+        "n_linears": len(linears),
+    }
+    torch.save(payload, str(store_dir / fname))
+    return {
+        "step": int(step),
+        "file": fname,
+        "module_key": module.key,
+        "n_qmaps": len(qmaps),
+        "n_linears": len(linears),
+        "linear_to_qmap": lin_to_qmap,
+        "n_params": sum(linear_keys.get(k, 0) for k in lin_to_qmap),
+    }
+
+
+def capture_clean_hessians(
+    hf_dir: str,
+    out_dir: str,
+    store_dir: str,
+    cal_rows: int = 64,
+    cal_cols: int = 2048,
+    seed: int = 1234,
+    device: int = 0,
+    max_modules: int | None = None,
+    ngram_bits: int = 8,
+) -> dict:
+    """Deterministic clean teacher-forced Hessian capture for Qwen4 (ExLlamaV3 v1.7.6)."""
+    from exllamav3 import Config, Model, Tokenizer
+    from exllamav3.conversion import convert_model as cm
+    from exllamav3.conversion.calibration_data import get_default_calibration
+    from exllamav3.modules import Linear
+    from exllamav3.util.memory import malloc_trim
+
+    from . import calibrate
+
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(store_dir, exist_ok=True)
+    if int(cal_cols) != 2048:
+        raise ValueError(f"Qwen4 MoE calibration rows are locked to 2048 tokens, got {cal_cols}")
+    lock = calibrate.set_deterministic(seed)
+    ngram_path = prepare_ngram_file(hf_dir, out_dir, ngram_bits=ngram_bits, device=device)
+    t0 = time.time()
+
+    with qwen4_ple_quant_patch():
+        config = Config.from_directory(hf_dir)
+        config.infer_params.packed_fp16_source = True
+        config.infer_params.ngram_stream_from_disk = False  # hold 20.8 GB sidecar in host RAM
+        config.stc.add_tensor_files(ngram_path, warn_if_override=False)
+        model = Model.from_config(config)
+        log(
+            f"architecture={config.architecture} modules={len(model.modules)} "
+            f"calibration_all_experts={getattr(model, 'calibration_all_experts', False)}"
+        )
+        tokenizer = Tokenizer.from_config(config)
+        cal_args = {"cal_rows": int(cal_rows), "cal_cols": int(cal_cols)}
+        rows = get_default_calibration(cal_args, tokenizer)
+        if len(rows) != int(cal_rows):
+            raise RuntimeError(f"calibration produced {len(rows)} rows, expected {cal_rows}")
+        for r in rows:
+            if tuple(r.shape) != (1, int(cal_cols)):
+                raise RuntimeError(f"bad calibration row shape {tuple(r.shape)}")
+        cal_data_path = Path(store_dir) / "cal_data.safetensors"
+        from safetensors.torch import save_file
+
+        cal_ids = torch.cat([r.long().cpu() for r in rows], dim=0).contiguous()
+        save_file({"input_ids": cal_ids}, str(cal_data_path))
+        cal_sha = hashlib.sha256(cal_ids.numpy().tobytes()).hexdigest()
+        log(
+            f"calibration rows={len(rows)} cols={cal_cols} tokens={cal_ids.numel()} sha256={cal_sha[:16]}"
+        )
+
+        schedule = model.conversion_schedule()
+        if max_modules is not None:
+            schedule = schedule[: int(max_modules)]
+        modes = sorted({m for _i, _inst, m in schedule})
+        if any(m != "full" for m in modes):
+            raise RuntimeError(f"unexpected Qwen4 conversion schedule modes: {modes}")
+        # Parameter counts for manifest/logging.
+        param_map: dict[str, int] = {}
+        for mod in model.modules:
+            for m in mod:
+                if isinstance(m, Linear):
+                    param_map[m.key] = int(m.in_features) * int(m.out_features)
+
+        state = [r.long().cpu().contiguous() for r in rows]
+        original_ids = [r.long().cpu().contiguous() for r in rows]
+        preserve: list[dict] = [{} for _ in rows]
+        manifest = {
+            "hf_dir": os.path.abspath(hf_dir),
+            "out_dir": os.path.abspath(out_dir),
+            "hessian_store": os.path.abspath(store_dir),
+            "cal_rows": int(cal_rows),
+            "cal_cols": int(cal_cols),
+            "cal_tokens": int(cal_ids.numel()),
+            "calibration_corpus": "exllamav3_default",
+            "calibration_overlap_with_heldout_golden": (
+                "none: capture uses ExLlamaV3 default calibration corpus; held-out golden uses "
+                "wt2_eval.txt/code_eval.txt slices"
+            ),
+            "cal_data": str(cal_data_path),
+            "cal_data_sha256": cal_sha,
+            "seed": int(seed),
+            "deterministic": lock,
+            "ngram_bits": int(ngram_bits),
+            "ngram_file": os.path.abspath(ngram_path),
+            "moe_calibration": (
+                "unweighted per-expert H_in; all-expert calibration (gate/up shared H per layer "
+                "is identical across experts; down H is per expert); no g^2 routing weighting; "
+                "clean teacher-forced unquantized hidden states (never quantized X_q)"
+            ),
+            "modules": [],
+            "linear_map": {},
+        }
+        for step, (idx, instance, _mode) in enumerate(schedule):
+            module = model.modules[idx]
+            if instance:
+                raise RuntimeError(
+                    f"repeated layer instance {instance} not supported for {module.key}"
+                )
+            t_mod = time.time()
+            load_dev = (
+                torch.device("cpu")
+                if module.caps.get("prefer_cpu")
+                else torch.device(f"cuda:{device}")
+            )
+            log(f"[{step + 1}/{len(schedule)}] {module.key} capture+advance unquantized")
+            defer = module.can_defer_load()
+            if defer:
+                config.stc.begin_deferred_load()
+            try:
+                module.load(load_dev, keep_source_weights=True)
+            finally:
+                if defer:
+                    config.stc.end_deferred_load()
+            try:
+                qmaps = module.get_qmaps()
+                # PLELayer takes a fused FP16 fast path that bypasses Linear.forward; force the
+                # reference op-by-op path during capture so key/value projection Hessians are
+                # recorded (qmap-patched PLE projections are part of the DP recipe).
+                if hasattr(module, "key_proj") and module.key_proj is not None:
+                    module.key_proj.quant_type = None
+                if hasattr(module, "value_proj") and module.value_proj is not None:
+                    module.value_proj.quant_type = None
+                save_rec = None
+                if qmaps:
+                    capture_H: dict = {}
+                    capture_sens: dict = {}
+                    all_experts = bool(getattr(model, "calibration_all_experts", False))
+                    for ri in range(len(state)):
+                        params = {
+                            "attn_mode": "flash_attn_nc",
+                            "capture": capture_H,
+                            "capture_sens": capture_sens,
+                            "activate_all_experts": all_experts,
+                            "capture_only": all_experts,
+                            "input_ids": original_ids[ri],
+                            "quant_preserve": dict(preserve[ri]),
+                        }
+                        x = module.prepare_for_device(state[ri], params)
+                        if isinstance(module, Linear) and module.key == "lm_head":
+                            # Capture only the input Hessian; do not materialize [T, 248320] logits.
+                            module.capture_H(x, params)
+                        else:
+                            y = module.forward(x, params)
+                            del y
+                        # Leave preserve untouched here: this is the capture_only forward pass;
+                        # the clean unquantized advance pass below owns preserve updates.
+                        del x
+                    save_rec = _store_hessians_for_module(
+                        Path(store_dir),
+                        step,
+                        module,
+                        capture_H,
+                        param_map,
+                    )
+                    if save_rec is not None:
+                        manifest["modules"].append(save_rec)
+                        manifest["linear_map"].update(save_rec["linear_to_qmap"])
+                    del capture_H, capture_sens
+
+                # Clean teacher-forced state advance through the UNQUANTIZED module.
+                if not (isinstance(module, Linear) and module.key == "lm_head"):
+                    for ri in range(len(state)):
+                        params = {
+                            "attn_mode": "flash_attn_nc",
+                            "input_ids": original_ids[ri],
+                            "quant_preserve": dict(preserve[ri]),
+                        }
+                        x = module.prepare_for_device(state[ri], params)
+                        y = module.forward(x, params)
+                        state[ri] = cm.store_state(y, state[ri])
+                        preserve[ri] = params.get("quant_preserve", preserve[ri])
+                        del y, x
+                else:
+                    # lm_head is last; state advance unnecessary on truncated runs.
+                    pass
+            finally:
+                module.unload()
+                config.stc.close()
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                malloc_trim()
+            log(
+                f"done {module.key} in {time.time() - t_mod:.1f}s "
+                f"(qmaps={len(qmaps) if qmaps else 0})"
+            )
+
+        manifest["elapsed_sec"] = round(time.time() - t0, 1)
+        manifest["n_steps"] = len(schedule)
+        # Save per-key files? No: linear_map points into per-module files; loader caches one file.
+        manifest_path = Path(store_dir) / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+        log(
+            f"wrote {manifest_path}: {len(manifest['linear_map'])} linear keys, "
+            f"{len(manifest['modules'])} Hessian files, {manifest['elapsed_sec']}s"
+        )
+    return manifest
+
+
+class Qwen4CleanHessianLoader:
+    """Serve precomputed clean Hessians to ExLlamaV3 convert_model.get_H_data."""
+
+    def __init__(self, store_dir: str | Path, orig_get_H_data):
+        self.store_dir = Path(store_dir)
+        self.orig_get_H_data = orig_get_H_data
+        self.manifest = json.loads((self.store_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.linear_map: dict[str, str] = dict(self.manifest["linear_map"])
+        self.file_for_key: dict[str, str] = {}
+        for rec in self.manifest["modules"]:
+            for key in rec["linear_to_qmap"]:
+                self.file_for_key[key] = rec["file"]
+        self._loaded_file: str | None = None
+        self._loaded_qmaps: dict[str, dict] = {}
+        self._hd_cache: dict[str, dict] = {}
+        self.stats = {"calls": 0, "file_loads": 0, "cache_hits": 0}
+
+    @staticmethod
+    def _unpack(packed: torch.Tensor, n: int) -> torch.Tensor:
+        # ExLlamaV3 v1.7.6 hessian_packed layout: block-packed upper triangle of 64x64 blocks.
+        B = 64
+        nb = -(-int(n) // B)
+        expected = (nb * (nb + 1) // 2) * B * B
+        if int(packed.numel()) != expected:
+            raise ValueError(
+                f"packed Hessian size {int(packed.numel())} != expected {expected} for n={n} "
+                f"(ExLlamaV3 block-packed layout)"
+            )
+        blocks = packed.reshape(-1, B, B)
+        full = torch.empty((nb * B, nb * B), dtype=packed.dtype, device=packed.device)
+        fv = full.view(nb, B, nb, B)
+        start = 0
+        for bi in range(nb):
+            row = blocks[start : start + nb - bi]
+            fv[bi, :, bi:, :] = row.permute(1, 0, 2)
+            if bi + 1 < nb:
+                fv[bi + 1 :, :, bi, :] = row[1:].transpose(1, 2)
+            start += nb - bi
+        return full if nb * B == n else full[:n, :n].contiguous()
+
+    def _ensure_file(self, fname: str) -> None:
+        if self._loaded_file == fname:
+            return
+        self._loaded_file = fname
+        self._loaded_qmaps = {}
+        self._hd_cache = {}
+        payload = torch.load(str(self.store_dir / fname), map_location="cpu", weights_only=False)
+        self._loaded_qmaps = payload["qmaps"]
+        self.stats["file_loads"] += 1
+        # Free previous module Hessians promptly.
+        gc.collect()
+
+    def _get_full_H(self, fname: str, qmap: str) -> torch.Tensor:
+        self._ensure_file(fname)
+        rec = self._loaded_qmaps[qmap]
+        if rec.get("packed", True):
+            return self._unpack(rec["H_packed"], int(rec["n"]))
+        # Stock ExLlamaV3 shares one H_data dict per qmap across linears with identical
+        # input (q/k/v, gate/up, PLE key/value); finalize_capture_H mutates that dict's H
+        # in place once and memoizes the factorization. Each unique qmap load gets its own
+        # independent matrix here; linears sharing the qmap reuse the same finalized dict.
+        return rec["H"].float().clone()
+
+    def get_H_data(self, args, linear, capture_H, state):
+        self.stats["calls"] += 1
+        key = linear.key
+        if key.startswith(("mtp.", "model.visual.", "visual.")):
+            return self.orig_get_H_data(args, linear, capture_H, state)
+        if key not in self.linear_map:
+            raise KeyError(
+                f"clean Hessian store lacks linear {key!r} "
+                f"({len(self.linear_map)} keys in manifest)"
+            )
+        if state is not None:
+            raise RuntimeError(
+                "Qwen4CleanHessianLoader requires precomputed-Hessian mode (state=None)"
+            )
+        fname = self.file_for_key[key]
+        qmap = self.linear_map[key]
+        cache_key = f"{fname}::{qmap}"
+        hd = self._hd_cache.get(cache_key)
+        if hd is None:
+            H = self._get_full_H(fname, qmap)
+            if H.shape != (linear.in_features, linear.in_features):
+                raise ValueError(
+                    f"{key}: Hessian shape {tuple(H.shape)} != in_features={linear.in_features}"
+                )
+            rec = self._loaded_qmaps[qmap]
+            count = max(int(rec.get("count", 1)), 1)
+            hd = linear.init_H_data(False)
+            hd.update(
+                {
+                    "H": H,
+                    "H_swap_device": linear.device,
+                    "packed": False,
+                    "n": int(linear.in_features),
+                    "first_key": key,
+                    "count": count,
+                    "num_total": count,
+                    "device": linear.device,
+                    "finalized": False,
+                }
+            )
+            self._hd_cache[cache_key] = hd
+        else:
+            self.stats["cache_hits"] += 1
+        return hd, None
+
+
+def loader_manifest(store_dir: str | Path) -> dict:
+    return json.loads((Path(store_dir) / "manifest.json").read_text(encoding="utf-8"))
+
+
+def make_probe_dir(dir_: str) -> str:
+    """Probe dir with one fake hin file so convert_model selects precomputed-Hessian mode."""
+    from safetensors.torch import save_file
+
+    probe_dir = os.path.join(dir_, "hessian_probe")
+    os.makedirs(probe_dir, exist_ok=True)
+    probe = os.path.join(probe_dir, "model.language_model.layers.0.input.safetensors")
+    if not os.path.exists(probe):
+        save_file({"hin": torch.zeros(1, dtype=torch.float32)}, probe)
+    return probe_dir
+
+
+def convert_qwen4(
+    hf_dir: str,
+    out_dir: str,
+    work_dir: str,
+    recipe: str,
+    hessian_store: str,
+    bits: float,
+    head_bits: float = 6.0,
+    mtp_bits: float = 5.0,
+    embed_bits: float = 16.0,
+    vision_bits: float = 6.0,
+    ngram_bits: int = 8,
+    codebook: str = "mul1",
+    device: int = 0,
+    resident_cap_gb: float = 12.0,
+    shard_size_mb: int = 4096,
+    out_json: str | None = None,
+    max_module: int | None = None,
+) -> dict:
+    from exllamav3.conversion import convert_model as cm
+
+    from . import calibrate
+
+    validate_qwen4_convert_args(
+        bits, head_bits, mtp_bits, embed_bits, vision_bits, ngram_bits, codebook
+    )
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(work_dir, exist_ok=True)
+    # Reject stale output checkpoints but allow a prepared ngram sidecar in out_dir.
+    stale = [
+        p.name
+        for p in Path(out_dir).glob("*.safetensors")
+        if p.name != "ngram_embedding.safetensors"
+    ]
+    if stale:
+        raise FileExistsError(f"out_dir already contains model shards: {stale[:5]}")
+    ngram_path = prepare_ngram_file(hf_dir, out_dir, ngram_bits=ngram_bits, device=device)
+    cal_data = Path(hessian_store) / "cal_data.safetensors"
+    probe_dir = make_probe_dir(hessian_store)
+    cal_rows = int(loader_manifest(hessian_store).get("cal_rows", 8))
+    argv = [
+        "-i",
+        str(hf_dir),
+        "-w",
+        str(work_dir),
+        "-o",
+        str(out_dir),
+        "-b",
+        str(bits),
+        "-hb",
+        str(head_bits),
+        "-mb",
+        str(mtp_bits),
+        "-eb",
+        str(int(embed_bits)),
+        "-vb",
+        str(int(vision_bits)),
+        "-ngb",
+        str(int(ngram_bits)),
+        "-ngf",
+        ngram_path,
+        "-cb",
+        codebook,
+        "-d",
+        str(int(device)),
+        "-rcp",
+        str(recipe),
+        "-hess",
+        probe_dir,
+        "-cr",
+        str(cal_rows),
+        "-cc",
+        "2048",
+        "-ss",
+        str(int(shard_size_mb)),
+    ]
+    if max_module is not None:
+        argv += ["--max_module", str(int(max_module))]
+
+    lock = calibrate.set_deterministic(1234)
+    args = cm.parser.parse_args(argv)
+    loader = Qwen4CleanHessianLoader(hessian_store, cm.get_H_data)
+    # No calibration forward pass: Hessians are clean teacher-forced, precomputed above.
+    if cal_data.exists():
+        log(f"using precomputed clean Hessians; cal_data={cal_data}")
+    orig_get_h = cm.get_H_data
+    t0 = time.time()
+    log(
+        f"starting stock EXL3 v1.7.6 Qwen4 conversion: bits={bits} head={head_bits} "
+        f"mtp={mtp_bits} embed={embed_bits} vision={vision_bits} ngram={ngram_bits} "
+        f"recipe={recipe} hessians={hessian_store}"
+    )
+    torch.set_grad_enabled(False)
+    try:
+        with qwen4_ple_quant_patch():
+            cm.get_H_data = loader.get_H_data
+            in_args, job_state, ok, err = cm.prepare(args)
+            if not ok:
+                raise RuntimeError(f"convert_model.prepare failed: {err}")
+            cm.main(in_args, job_state)
+    finally:
+        cm.get_H_data = orig_get_h
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    elapsed = round(time.time() - t0, 1)
+    acct = analyze_exl3(out_dir)
+    res = {
+        "out_dir": os.path.abspath(out_dir),
+        "hf_dir": os.path.abspath(hf_dir),
+        "argv": argv,
+        "bits": float(bits),
+        "head_bits": float(head_bits),
+        "embed_bits": float(embed_bits),
+        "mtp_bits": float(mtp_bits),
+        "vision_bits": float(vision_bits),
+        "ngram_bits": int(ngram_bits),
+        "codebook": codebook,
+        "hessian_store": os.path.abspath(hessian_store),
+        "hessian_stats": loader.stats,
+        "deterministic": lock,
+        "accounting": acct,
+        "resident_cap_gb": float(resident_cap_gb),
+        "resident_cap_ok": bool(
+            acct["resident_gb_excl_mtp_host_embed"] <= float(resident_cap_gb) + 1e-9
+        ),
+        "sec": elapsed,
+    }
+    if out_json:
+        Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_json).write_text(json.dumps(res, indent=1), encoding="utf-8")
+    log(
+        f"conversion done in {elapsed}s; resident={acct['resident_gb_excl_mtp_host_embed']} GB "
+        f"(cap {resident_cap_gb}); ngram_excluded={acct['ngram_sidecar_gb_excluded']} GB"
+    )
+    if not res["resident_cap_ok"]:
+        raise RuntimeError(
+            f"resident_gb {acct['resident_gb_excl_mtp_host_embed']} > cap {resident_cap_gb}"
+        )
+    return res
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Qwen4-35B-A3B clean calibration + stock EXL3 pipeline"
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p1 = sub.add_parser("prepare-ngram")
+    p1.add_argument("--hf-dir", required=True)
+    p1.add_argument("--out-dir", required=True)
+    p1.add_argument("--ngram-bits", type=int, default=8)
+    p1.add_argument("--device", type=int, default=0)
+    p1.add_argument("--force", action="store_true")
+
+    p2 = sub.add_parser("capture-hessians")
+    p2.add_argument("--hf-dir", required=True)
+    p2.add_argument("--out-dir", required=True)
+    p2.add_argument("--hessian-dir", required=True)
+    p2.add_argument("--cal-rows", type=int, default=64)
+    p2.add_argument("--cal-cols", type=int, default=2048)
+    p2.add_argument("--seed", type=int, default=1234)
+    p2.add_argument("--device", type=int, default=0)
+    p2.add_argument("--max-modules", type=int, default=None)
+    p2.add_argument("--ngram-bits", type=int, default=8)
+    p2.add_argument("--out-json", default=None)
+
+    p3 = sub.add_parser("convert")
+    p3.add_argument("--hf-dir", required=True)
+    p3.add_argument("--out-dir", required=True)
+    p3.add_argument("--work-dir", required=True)
+    p3.add_argument("--recipe", required=True)
+    p3.add_argument("--hessian-dir", required=True)
+    p3.add_argument("--bits", type=float, required=True)
+    p3.add_argument("--head-bits", type=float, default=6.0)
+    p3.add_argument("--mtp-bits", type=float, default=5.0)
+    p3.add_argument("--embed-bits", type=float, default=16.0)
+    p3.add_argument("--vision-bits", type=float, default=6.0)
+    p3.add_argument("--ngram-bits", type=int, default=8)
+    p3.add_argument("--codebook", default="mul1")
+    p3.add_argument("--device", type=int, default=0)
+    p3.add_argument("--resident-cap-gb", type=float, default=12.0)
+    p3.add_argument("--shard-size-mb", type=int, default=4096)
+    p3.add_argument("--out-json", default=None)
+    p3.add_argument("--max-module", type=int, default=None)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "prepare-ngram":
+        path = prepare_ngram_file(
+            args.hf_dir, args.out_dir, args.ngram_bits, args.device, force=args.force
+        )
+        print(json.dumps({"ngram_file": path}, indent=1))
+        return 0
+    if args.cmd == "capture-hessians":
+        res = capture_clean_hessians(
+            args.hf_dir,
+            args.out_dir,
+            args.hessian_dir,
+            cal_rows=args.cal_rows,
+            cal_cols=args.cal_cols,
+            seed=args.seed,
+            device=args.device,
+            max_modules=args.max_modules,
+            ngram_bits=args.ngram_bits,
+        )
+        if args.out_json:
+            Path(args.out_json).write_text(
+                json.dumps({k: v for k, v in res.items() if k != "linear_map"}, indent=1),
+                encoding="utf-8",
+            )
+        print(
+            json.dumps(
+                {
+                    k: res[k]
+                    for k in (
+                        "cal_rows",
+                        "cal_cols",
+                        "cal_tokens",
+                        "cal_data_sha256",
+                        "n_steps",
+                        "ngram_bits",
+                        "elapsed_sec",
+                    )
+                    if k in res
+                },
+                indent=1,
+            )
+        )
+        return 0
+    if args.cmd == "convert":
+        res = convert_qwen4(
+            args.hf_dir,
+            args.out_dir,
+            args.work_dir,
+            args.recipe,
+            args.hessian_dir,
+            args.bits,
+            args.head_bits,
+            args.mtp_bits,
+            args.embed_bits,
+            args.vision_bits,
+            args.ngram_bits,
+            args.codebook,
+            args.device,
+            args.resident_cap_gb,
+            args.shard_size_mb,
+            args.out_json,
+            args.max_module,
+        )
+        print(
+            json.dumps(
+                {
+                    k: res[k]
+                    for k in (
+                        "out_dir",
+                        "bits",
+                        "head_bits",
+                        "embed_bits",
+                        "mtp_bits",
+                        "vision_bits",
+                        "ngram_bits",
+                        "accounting",
+                        "resident_cap_ok",
+                        "sec",
+                    )
+                },
+                indent=1,
+            )
+        )
+        return 0 if res.get("resident_cap_ok") else 2
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

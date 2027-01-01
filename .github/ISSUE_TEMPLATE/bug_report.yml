@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a reproducible bug in hybrid-ptq.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact Command & Traceback
+      description: Paste the CLI command and full error output.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment (GPU, VRAM, OS, Python, ExLlamaV3 version)
+      placeholder: "RTX 3060 12 GB / Linux / Python 3.11 / ExLlamaV3 v1.7.6"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true

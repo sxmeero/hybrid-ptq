@@ -1,0 +1,209 @@
+{
+ "config": {
+  "lr_svh": 0.00025,
+  "lr_norm": 2.5e-05,
+  "warmup_frac": 0.08,
+  "grad_clip": 0.5,
+  "grad_accum": 4,
+  "seq_cap": 4096,
+  "steps": 80,
+  "alpha_fallback": [
+   1.0,
+   0.75,
+   0.5
+  ],
+  "student_topk": 64,
+  "lm_head_chunk": 256
+ },
+ "before": {
+  "domains": {
+   "agentic": {
+    "count": 16957,
+    "mean": 0.13398310542106628,
+    "median": 0.00012092938413843513,
+    "p99": 3.3385844230651855,
+    "p99_9": 7.7956061363220215,
+    "max": 13.737044334411621,
+    "top1": 0.9453912838355841
+   },
+   "chat_multi": {
+    "count": 22864,
+    "mean": 0.10300286114215851,
+    "median": 0.036688048392534256,
+    "p99": 1.0415854454040527,
+    "p99_9": 3.085252046585083,
+    "max": 6.035180568695068,
+    "top1": 0.8676084674597621
+   },
+   "code": {
+    "count": 19233,
+    "mean": 0.05005482956767082,
+    "median": 0.0036824929993599653,
+    "p99": 0.7852132320404053,
+    "p99_9": 2.8622474670410156,
+    "max": 10.5096435546875,
+    "top1": 0.9453023449279884
+   },
+   "math": {
+    "count": 20088,
+    "mean": 0.11582830548286438,
+    "median": 0.022602371871471405,
+    "p99": 1.8073786497116089,
+    "p99_9": 4.797750949859619,
+    "max": 8.008824348449707,
+    "top1": 0.8943647949024293
+   },
+   "prose": {
+    "count": 17418,
+    "mean": 0.08454214036464691,
+    "median": 0.024889562278985977,
+    "p99": 1.0766618251800537,
+    "p99_9": 5.372058391571045,
+    "max": 13.108915328979492,
+    "top1": 0.8893673211620163
+   }
+  },
+  "pooled": {
+   "count": 96560,
+   "mean": 0.09723516553640366,
+   "median": 0.013333733193576336,
+   "p99": 1.5013222694396973,
+   "p99_9": 5.562775135040283,
+   "max": 13.737044334411621,
+   "top1": 0.9062344656172328
+  }
+ },
+ "after": {
+  "pooled": {
+   "mean": 0.09588,
+   "p99_9": 5.58963,
+   "top1": 0.909082435791218
+  },
+  "note": "selected step48 alpha=0.5; full per-domain after-eval not saved before disk-full export crash; full model eval in results_phase4_p4v6_onq_full.json"
+ },
+ "gate": {
+  "passed": true,
+  "selected_checkpoint": "step48",
+  "selected_alpha": 0.5,
+  "mean_before": 0.09723516553640366,
+  "mean_after": 0.09588,
+  "mean_rel_drop": 0.0139,
+  "p99_9_before": 5.562775135040283,
+  "p99_9_after": 5.58963,
+  "p99_9_rel_change": 0.0048,
+  "top1_before": 0.9062344656172328,
+  "top1_after": 0.909082435791218,
+  "top1_delta": 0.0028479701739851926,
+  "checks": {
+   "mean_ok": true,
+   "p99_9_ok": true,
+   "max_ok": true,
+   "top1_ok": true,
+   "domain_ok": true,
+   "all_domains_dropped": false
+  },
+  "p99_9_tol": 0.02,
+  "domain_regression_tol": 0.02,
+  "require_all_domains_drop": false,
+  "stock_load_verify": {
+   "model_dir": "<work>/models/exl3_27b_2.5_p4v6_onq",
+   "n_files": 2,
+   "custom_keys": [],
+   "recurrent_dtype": "torch.float32",
+   "recurrent_state_layers": 48,
+   "forward_smoke_top1": 279,
+   "forward_ok": true
+  }
+ },
+ "candidate_evaluations": [
+  {
+   "checkpoint": "step80",
+   "alpha": 1.0,
+   "pooled": {
+    "mean": 0.09602,
+    "p99_9": 5.75738,
+    "top1": 0.9098073736536868
+   },
+   "passed": false,
+   "mean_rel_drop": 0.0125,
+   "p99_9_rel": 0.035,
+   "all_domains_dropped": false
+  },
+  {
+   "checkpoint": "step80",
+   "alpha": 0.75,
+   "pooled": {
+    "mean": 0.0958,
+    "p99_9": 5.67904,
+    "top1": 0.909496685998343
+   },
+   "passed": false,
+   "mean_rel_drop": 0.0147,
+   "p99_9_rel": 0.0209,
+   "all_domains_dropped": false
+  },
+  {
+   "checkpoint": "step80",
+   "alpha": 0.5,
+   "pooled": {
+    "mean": 0.09579,
+    "p99_9": 5.69974,
+    "top1": 0.9088649544324772
+   },
+   "passed": false,
+   "mean_rel_drop": 0.0149,
+   "p99_9_rel": 0.0246,
+   "all_domains_dropped": false
+  },
+  {
+   "checkpoint": "step48",
+   "alpha": 1.0,
+   "pooled": {
+    "mean": 0.09602,
+    "p99_9": 5.73195,
+    "top1": 0.9094656172328086
+   },
+   "passed": false,
+   "mean_rel_drop": 0.0125,
+   "p99_9_rel": 0.0304,
+   "all_domains_dropped": false
+  },
+  {
+   "checkpoint": "step48",
+   "alpha": 0.75,
+   "pooled": {
+    "mean": 0.0957,
+    "p99_9": 5.69081,
+    "top1": 0.9093724109362055
+   },
+   "passed": false,
+   "mean_rel_drop": 0.0158,
+   "p99_9_rel": 0.023,
+   "all_domains_dropped": false
+  },
+  {
+   "checkpoint": "step48",
+   "alpha": 0.5,
+   "pooled": {
+    "mean": 0.09588,
+    "p99_9": 5.58963,
+    "top1": 0.909082435791218
+   },
+   "passed": true,
+   "mean_rel_drop": 0.0139,
+   "p99_9_rel": 0.0048,
+   "all_domains_dropped": false
+  }
+ ],
+ "exported": true,
+ "rejected": false,
+ "peak_vram_alloc_gb": 18.09,
+ "train_sec": 6322.6,
+ "sec": 7694.0,
+ "train_tokens": 1590253,
+ "train_masked_tokens": 1558195,
+ "n_rollouts": 60,
+ "eval_tokens": 135500,
+ "reconstructed_from_log": true,
+ "export_recovery_note": "Original recover run passed gate (step48 alpha=0.5) then export_patched_model raised ENOSPC because disk was full; disk was resized to 360 GB and export was recovered from trained_params_selected.pt; verify_stock_load passed."
+}

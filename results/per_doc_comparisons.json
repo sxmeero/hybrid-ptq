@@ -1,0 +1,38 @@
+{
+ "seed": 1234,
+ "n_bootstrap": 5000,
+ "metric": "per-doc mean KLD on public_256_fix (58 docs, 11340 positions)",
+ "comparisons": {
+  "p4v6_vs_p1b": {
+   "candidate": "p4v6",
+   "baseline": "p1b",
+   "n_docs": 58,
+   "candidate_mean": 0.06702488358935406,
+   "baseline_mean": 0.06531725284354441,
+   "mean_diff": 0.0017076307458096537,
+   "bootstrap_ci95": [
+    -0.002605936970915003,
+    0.005686341045456453
+   ],
+   "win_rate": 0.41379310344827586,
+   "wilcoxon_stat": 1008.0,
+   "wilcoxon_p_one_sided_less": 0.8811406424430174
+  },
+  "p4v6_onq_vs_p1b": {
+   "candidate": "p4v6_onq",
+   "baseline": "p1b",
+   "n_docs": 58,
+   "candidate_mean": 0.06517991047866385,
+   "baseline_mean": 0.06531725284354441,
+   "mean_diff": -0.0001373423648805454,
+   "bootstrap_ci95": [
+    -0.004598992968235036,
+    0.0036960830534647736
+   ],
+   "win_rate": 0.5,
+   "wilcoxon_stat": 879.0,
+   "wilcoxon_p_one_sided_less": 0.5721871252813608
+  }
+ },
+ "nariq_2.5_note": "No per-doc public_256_fix scores cached for NariQ 2.5; existing nariq_2.5_short_8k.json.rows covers the full 596-doc public set, not the 58-doc public_256_fix subset; aggregate KLD 0.13889 (574-doc <=8K) reported in summary_phase4.json."
+}

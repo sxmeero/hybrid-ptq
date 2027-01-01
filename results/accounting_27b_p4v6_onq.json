@@ -1,0 +1,42 @@
+{
+ "model_dir": "<work>/models/exl3_27b_2.5_p4v6_onq",
+ "n_safetensors": 2,
+ "n_tensors": 3080,
+ "bytes_by_group": {
+  "text_trunk": 7483769408,
+  "embed": 2542796800,
+  "lm_head": 954055684,
+  "mtp": 265720864,
+  "vision": 570139024
+ },
+ "params_by_group": {
+  "text_trunk": 24353201664,
+  "embed": 1271398400,
+  "lm_head": 1271398400,
+  "mtp": 424699392,
+  "vision": 571306112
+ },
+ "text_file_gb_excl_mtp": 10.9806,
+ "text_file_gb_incl_mtp": 11.2463,
+ "text_file_gb_incl_vision": 11.8165,
+ "resident_gb_excl_mtp_host_embed": 8.4378,
+ "text_params_excl_mtp": 26895998464,
+ "text_params_incl_mtp": 27320697856,
+ "nonembed_params": 25624600064,
+ "bpw_text_excl_mtp": 3.2661,
+ "bpw_text_incl_mtp": 3.2931,
+ "bpw_nonembed_excl_mtp": 2.6343,
+ "bpw_all_host_embed_zero_excl_mtp": 2.5098,
+ "verify": {
+  "model_dir": "<work>/models/exl3_27b_2.5_p4v6_onq",
+  "exllamav3_version": "unknown",
+  "n_files": 2,
+  "custom_keys": [],
+  "recurrent_dtype": "torch.float32",
+  "recurrent_state_layers": 48,
+  "forward_smoke_top1": 279,
+  "forward_ok": true
+ },
+ "selected_alpha": 0.5,
+ "selected_checkpoint": "step48"
+}

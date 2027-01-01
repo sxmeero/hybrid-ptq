@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# ML weights & binary artifacts (host on Hugging Face, never git)
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.onnx
+*.tgz
+*.zip
+models/
+checkpoints/
+
+# Logs, secrets & scratch
+*.log
+.env
+.env.*
+.gcp_tmp/
+.qwen4_probe/
+tmp/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

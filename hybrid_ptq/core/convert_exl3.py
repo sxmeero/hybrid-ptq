@@ -1,0 +1,341 @@
+"""Stock ExLlamaV3 (>= v1.7.6) EXL3 conversion wrapper with streamed challenge Hessians.
+
+Hard invariants enforced before calling ExLlamaV3:
+  * codebook mul1, embed 16-bit host (``-eb 16``), lm_head >= 6-bit (``-hb >= 6``),
+    MTP 5-bit floor (``-mb 5``), recipe-driven trunk allocation.
+  * challenge Hessians are streamed one shard at a time (1-file FIFO) via calibrate.
+  * post-conversion accounting must satisfy ``resident_gb <= resident_cap_gb``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import os
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+import torch
+
+from . import calibrate
+from .export_stock import analyze_exl3
+
+EXPECTED_EXLLAMAV3 = "1.7.6"
+
+
+def check_exllamav3_api(expected: str = EXPECTED_EXLLAMAV3) -> dict:
+    """Verify installed ExLlamaV3 version (incl. source checkouts) and conversion API compatibility."""
+    version = None
+    try:
+        from importlib.metadata import version as pkg_version
+
+        version = pkg_version("exllamav3")
+    except Exception:
+        try:
+            import exllamav3
+            from exllamav3 import version as vmod
+
+            version = getattr(vmod, "__version__", None) or getattr(exllamav3, "__version__", None)
+            if version is None:
+                # fallback: git describe on source checkout
+                import subprocess
+
+                src_dir = Path(exllamav3.__file__).resolve().parents[1]
+                version = subprocess.check_output(
+                    ["git", "-C", str(src_dir), "describe", "--tags", "--always"],
+                    text=True,
+                ).strip()
+        except Exception as e:
+            raise RuntimeError(f"exllamav3 not importable: {e}") from e
+    git_describe = None
+    try:
+        import subprocess
+
+        import exllamav3
+
+        src_dir = Path(exllamav3.__file__).resolve().parents[1]
+        git_describe = subprocess.check_output(
+            ["git", "-C", str(src_dir), "describe", "--tags", "--always"],
+            text=True,
+        ).strip()
+    except Exception:
+        pass
+    from exllamav3.conversion import convert_model as cm
+    from exllamav3.conversion.allocation import create_q_strategy, create_q_strategy_from_recipe
+    from exllamav3.modules import Linear
+
+    required = [
+        "parser",
+        "prepare",
+        "main",
+        "get_H_data",
+        "make_quant_args",
+        "get_base_model",
+        "save_tensor",
+    ]
+    missing = [name for name in required if not hasattr(cm, name)]
+    if missing:
+        raise RuntimeError(f"exllamav3 conversion API missing: {missing}")
+    for fn in (create_q_strategy, create_q_strategy_from_recipe, Linear):
+        if fn is None:
+            raise RuntimeError("exllamav3 conversion allocation/Linear API missing")
+    flags = {}
+    try:
+        help_txt = cm.parser.format_help()
+        for fl in ("--recipe", "-eb", "-hb", "-mb", "-cb"):
+            flags[fl] = fl in help_txt
+    except Exception:
+        pass
+    info = {
+        "version": version,
+        "expected": expected,
+        "git_describe": git_describe,
+        "api_ok": True,
+        "flags": flags,
+        "torch": torch.__version__,
+    }
+    if expected and version and not str(version).lstrip("v").startswith(str(expected)):
+        info["version_mismatch"] = True
+    return info
+
+
+def make_probe_dir(dir_: str) -> str:
+    """Probe dir containing a tiny 'hin' file so convert_model selects precomputed-Hessian mode."""
+    from safetensors.torch import save_file
+
+    probe_dir = os.path.join(dir_, "probe")
+    os.makedirs(probe_dir, exist_ok=True)
+    probe = os.path.join(probe_dir, "model.language_model.layers.0.input.safetensors")
+    if not os.path.exists(probe):
+        save_file({"hin": torch.zeros(1, dtype=torch.float32)}, probe)
+    return probe_dir
+
+
+def validate_invariants(
+    head_bits: float, embed_bits: float, mtp_bits: float, codebook: str
+) -> None:
+    if codebook != "mul1":
+        raise ValueError(f"only stock mul1 codebook allowed, got {codebook!r}")
+    if float(head_bits) < 6.0 - 1e-9:
+        raise ValueError(f"lm_head floor violated: -hb {head_bits} < 6")
+    if float(embed_bits) != 16.0:
+        raise ValueError(f"embed must be host BF16 (-eb 16), got {embed_bits}")
+    if float(mtp_bits) < 5.0 - 1e-9:
+        raise ValueError(f"MTP floor violated: -mb {mtp_bits} < 5")
+
+
+def build_convert_argv(
+    hf_dir: str,
+    work_dir: str,
+    out_dir: str,
+    bits: float,
+    recipe: str | None,
+    head_bits: float = 6.0,
+    mtp_bits: float = 5.0,
+    embed_bits: float = 16.0,
+    codebook: str = "mul1",
+    vision_bits: float | None = None,
+    device: int = 0,
+    extra: list[str] | None = None,
+) -> list[str]:
+    validate_invariants(head_bits, embed_bits, mtp_bits, codebook)
+    argv = [
+        "-i",
+        str(hf_dir),
+        "-w",
+        str(work_dir),
+        "-o",
+        str(out_dir),
+        "-b",
+        str(bits),
+        "-hb",
+        str(head_bits),
+        "-mb",
+        str(mtp_bits),
+        "-eb",
+        str(int(embed_bits)),
+        "-cb",
+        codebook,
+        "-d",
+        str(int(device)),
+    ]
+    if recipe:
+        argv += ["--recipe", str(recipe)]
+    if vision_bits is not None:
+        argv += ["--vision_bits", str(vision_bits)]
+    if extra:
+        argv += list(extra)
+    return argv
+
+
+def streamed_convert(
+    hf_dir: str,
+    work_dir: str,
+    out_dir: str,
+    bits: float,
+    recipe: str | None = None,
+    head_bits: float = 6.0,
+    mtp_bits: float = 5.0,
+    embed_bits: float = 16.0,
+    codebook: str = "mul1",
+    stream_repo: str = calibrate.REPO_ID,
+    stream_prefix: str = calibrate.PREFIX,
+    stream_tmp: str | None = None,
+    device: int = 0,
+    vision_bits: float | None = None,
+    extra: list[str] | None = None,
+    resident_cap_gb: float | None = None,
+) -> dict:
+    """Run ExLlamaV3 convert_model with 1-file FIFO streaming challenge Hessians."""
+    from exllamav3.conversion import convert_model as cm
+
+    validate_invariants(head_bits, embed_bits, mtp_bits, codebook)
+    os.makedirs(work_dir, exist_ok=True)
+    if stream_tmp is None:
+        stream_tmp = os.path.join(tempfile.gettempdir(), "hess_stream")
+    os.makedirs(os.path.dirname(os.path.abspath(out_dir)), exist_ok=True)
+    tmp_dir = os.path.abspath(os.path.expanduser(stream_tmp))
+    os.makedirs(tmp_dir, exist_ok=True)
+    argv = build_convert_argv(
+        hf_dir,
+        work_dir,
+        out_dir,
+        bits,
+        recipe,
+        head_bits,
+        mtp_bits,
+        embed_bits,
+        codebook,
+        vision_bits,
+        device,
+        extra,
+    )
+    args = cm.parser.parse_args(argv)
+    args.hessians = make_probe_dir(tmp_dir)
+    loader = calibrate.StreamingHessianLoader(stream_repo, stream_prefix, tmp_dir)
+    orig_get_h = cm.get_H_data
+    cm.get_H_data = loader.get_H_data
+    t0 = time.time()
+    torch.set_grad_enabled(False)
+    try:
+        in_args, job_state, ok, err = cm.prepare(args)
+        if not ok:
+            raise RuntimeError(f"convert_model.prepare failed: {err}")
+        try:
+            cm.main(in_args, job_state)
+        finally:
+            calibrate.log(
+                f"stream done: {loader.n_files} Hessian files, "
+                f"{loader.bytes_downloaded / 1e9:.2f} GB, peak layer cache "
+                f"{loader.peak_cache_files} files / {loader.peak_cache_bytes / 1e9:.2f} GB",
+                "stream-hess",
+            )
+    finally:
+        cm.get_H_data = orig_get_h
+        if os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    elapsed = round(time.time() - t0, 1)
+    acct = analyze_exl3(out_dir)
+    res = {
+        "out_dir": out_dir,
+        "argv": argv,
+        "bits": bits,
+        "head_bits": head_bits,
+        "embed_bits": embed_bits,
+        "mtp_bits": mtp_bits,
+        "codebook": codebook,
+        "stream": {
+            "n_files": loader.n_files,
+            "bytes_downloaded": loader.bytes_downloaded,
+            "peak_cache_files": loader.peak_cache_files,
+            "peak_cache_bytes": loader.peak_cache_bytes,
+        },
+        "accounting": acct,
+        "sec": elapsed,
+    }
+    if resident_cap_gb is not None:
+        res["resident_cap_gb"] = float(resident_cap_gb)
+        res["resident_cap_ok"] = bool(
+            acct["resident_gb_excl_mtp_host_embed"] <= float(resident_cap_gb) + 1e-9
+        )
+        if not res["resident_cap_ok"]:
+            raise RuntimeError(
+                f"converted resident_gb {acct['resident_gb_excl_mtp_host_embed']} > cap {resident_cap_gb}"
+            )
+    return res
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Streamed stock EXL3 conversion")
+    ap.add_argument("--check-api", action="store_true", help="only verify ExLlamaV3 API/version")
+    ap.add_argument("--hf-dir")
+    ap.add_argument("--work-dir")
+    ap.add_argument("--out-dir")
+    ap.add_argument("--bits", type=float, default=2.43)
+    ap.add_argument("--recipe", default=None)
+    ap.add_argument("--head-bits", type=float, default=6.0)
+    ap.add_argument("--mtp-bits", type=float, default=5.0)
+    ap.add_argument("--embed-bits", type=float, default=16.0)
+    ap.add_argument("--codebook", default="mul1")
+    ap.add_argument("--vision-bits", type=float, default=None)
+    ap.add_argument("--stream-repo", default=calibrate.REPO_ID)
+    ap.add_argument("--stream-prefix", default=calibrate.PREFIX)
+    ap.add_argument("--stream-tmp", default=None)
+    ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--resident-cap-gb", type=float, default=8.44)
+    ap.add_argument("--out-json", default=None)
+    args = ap.parse_args(argv)
+    if args.check_api:
+        info = check_exllamav3_api()
+        print(json.dumps(info, indent=1))
+        return 0 if not info.get("version_mismatch") else 2
+    if not (args.hf_dir and args.work_dir and args.out_dir):
+        ap.error("--hf-dir --work-dir --out-dir required")
+    res = streamed_convert(
+        args.hf_dir,
+        args.work_dir,
+        args.out_dir,
+        args.bits,
+        args.recipe,
+        args.head_bits,
+        args.mtp_bits,
+        args.embed_bits,
+        args.codebook,
+        args.stream_repo,
+        args.stream_prefix,
+        args.stream_tmp,
+        args.device,
+        args.vision_bits,
+        resident_cap_gb=args.resident_cap_gb,
+    )
+    print(
+        json.dumps(
+            {
+                k: res[k]
+                for k in (
+                    "out_dir",
+                    "bits",
+                    "head_bits",
+                    "embed_bits",
+                    "mtp_bits",
+                    "stream",
+                    "accounting",
+                    "sec",
+                )
+            },
+            indent=1,
+        )
+    )
+    if args.out_json:
+        Path(args.out_json).write_text(json.dumps(res, indent=1), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

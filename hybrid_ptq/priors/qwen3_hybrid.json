@@ -1,0 +1,690 @@
+{
+  "family": "qwen3_hybrid",
+  "model": "Qwen/Qwen3.8-27B",
+  "version": 6,
+  "description": "Portable Qwen3.5/Qwen3.8 hybrid family prior for global VRAM DP allocation. Role weights and depth slopes are refined empirically by the quantized-base role-swap KLD probe (core.calibrate). Default resolution targets <=2.5 bpw trunk and exact 6-bit lm_head; v1.0 also supports >2.5 bpw trunk targets (--target-bpw >2.5) and >6-bit lm_head targets (--head-bits 8) through the explicit target sets below without changing the default solve.",
+  "allowed_bits_head": [
+    6.0,
+    8.0
+  ],
+  "allowed_bits_trunk_upgrade": [
+    3.0,
+    3.5,
+    4.0,
+    5.0,
+    6.0,
+    8.0
+  ],
+  "allowed_bits": [
+    2.0,
+    2.5,
+    3.0,
+    3.5,
+    4.0,
+    5.0,
+    6.0,
+    8.0
+  ],
+  "allowed_bits_mid": [
+    2.0,
+    2.5
+  ],
+  "allowed_bits_edge": [
+    2.5
+  ],
+  "edge_layers": 5,
+  "floors": {
+    "head_bits": 6.0,
+    "embed_bits": 16.0,
+    "mtp_bits": 5.0,
+    "vision_bits": 6.0,
+    "edge_min_bits": 2.5,
+    "role_min_bits": {
+      "attn_kv": 2.5,
+      "attn_qo": 2.5,
+      "ssm_gate": 2.5,
+      "ssm_out": 2.5
+    }
+  },
+  "role_weights": {
+    "vocab_out": 1.0,
+    "attn_kv": 8.0,
+    "attn_qo": 1.0,
+    "ssm_in": 0.1106,
+    "ssm_gate": 2.6956,
+    "ssm_out": 2.2972,
+    "mlp_up_gate": 0.4478,
+    "mlp_down": 0.3107,
+    "mtp": 1.0,
+    "vision": 1.0
+  },
+  "depth_curve": {
+    "note": "Flat depth multiplier; depth sensitivity is carried by the kappa profile. Stage 1 probe depth deltas had low SNR/negative early-layer signs and were rejected.",
+    "knots_u": [
+      0.0,
+      1.0
+    ],
+    "mult": [
+      1.0,
+      1.0
+    ],
+    "depth_log_slope": 0.0
+  },
+  "proxy_error_prior": {
+    "ref_bits": 2.5,
+    "decay_gamma": 2.0,
+    "note": "Trellis MSE proxy scales as e(K) = e(K_ref) * 2^(-gamma * (K - K_ref)); gamma=2 gives 4^-dK. Without measured proxy errors, role base errors are used.",
+    "base_per_role": {
+      "vocab_out": 0.0002,
+      "attn_kv": 0.008,
+      "attn_qo": 0.008,
+      "ssm_in": 0.0068,
+      "ssm_gate": 0.0033,
+      "ssm_out": 0.0159,
+      "mlp_up_gate": 0.013,
+      "mlp_down": 0.0206,
+      "mtp": 0.005,
+      "vision": 0.005
+    }
+  },
+  "kappa_knots": [
+    [
+      0,
+      0.0
+    ],
+    [
+      64,
+      0.0
+    ]
+  ],
+  "q": 1.00045,
+  "byte_model": {
+    "overhead_per_tensor_bytes": 165193,
+    "head_overhead_bytes": 506884,
+    "embed_host": true,
+    "note": "Calibrated from Phase 3 P1b EXL3 accounting: trunk bytes = sum(params*K/8) + n_tensors*165193; lm_head overhead 506,884 B."
+  },
+  "fp32_guards": {
+    "A_log": "fp32",
+    "dt_bias": "fp32",
+    "conv1d": "fp16",
+    "ssm_norm": "fp16",
+    "norms": "fp16",
+    "routers": "fp16"
+  },
+  "runtime": {
+    "gdn_recurrent_dtype": "fp32",
+    "kv_cache": {
+      "attention_only": true,
+      "allowed": [
+        "fp16",
+        "q8",
+        "q4"
+      ],
+      "eval_default": "fp16",
+      "speed_eval": [
+        "q8",
+        "q4"
+      ]
+    }
+  },
+  "deterministic": {
+    "seed": 1234,
+    "teacher_top1_min": 0.95,
+    "teacher_logp_mae_max": 0.015,
+    "cudnn_deterministic": true,
+    "allow_tf32": false
+  },
+  "recovery": {
+    "lr_svh": 0.00025,
+    "lr_svh_range": [
+      0.0002,
+      0.0003
+    ],
+    "lr_norm": 2.5e-05,
+    "warmup_frac": 0.08,
+    "grad_clip": 0.5,
+    "grad_accum": 4,
+    "seq_cap": 4096,
+    "lm_head_chunk": 256,
+    "student_topk": 64,
+    "alpha_fallback": [
+      1.0,
+      0.75,
+      0.5
+    ],
+    "gate": {
+      "mean_must_drop": true,
+      "p99_9_tol": 0.02,
+      "top1_must_not_drop": true,
+      "domain_regression_tol": 0.02,
+      "require_all_domains_drop": false
+    }
+  },
+  "probe": {
+    "status": "locked",
+    "date": "2026-12-31T04:46:01Z",
+    "model_dir": "models/exl3_27b_2.5_p1",
+    "golden_dir": "challenge/golden/public",
+    "proxy_log": "27b_p1_convert.log",
+    "probe_docs": [
+      1,
+      20,
+      34,
+      49,
+      67,
+      88,
+      108,
+      123,
+      140,
+      161,
+      176,
+      197,
+      218,
+      235,
+      256,
+      278,
+      297,
+      326,
+      344,
+      362,
+      378,
+      394,
+      410,
+      429,
+      451,
+      468,
+      483,
+      500,
+      519,
+      539,
+      558,
+      580
+    ],
+    "positions": 16135,
+    "base_kld_mean": 0.049756694585084915,
+    "base_kld_p99_9": 1.9487786293029785,
+    "base_kld_top1": 0.9142857142857143,
+    "swap_bits": 2.0,
+    "pooled_role_swaps": [
+      {
+        "role": "ssm_in",
+        "layers": [
+          14,
+          33,
+          52
+        ],
+        "delta_kld": 8.412078022956848e-05,
+        "proxy_sum": 0.019566,
+        "delta_per_proxy": 0.004299334571683966
+      },
+      {
+        "role": "ssm_gate",
+        "layers": [
+          14,
+          33,
+          52
+        ],
+        "delta_kld": 0.0012301132082939148,
+        "proxy_sum": 0.007793,
+        "delta_per_proxy": 0.1578484804688714
+      },
+      {
+        "role": "ssm_out",
+        "layers": [
+          14,
+          33,
+          52
+        ],
+        "delta_kld": 0.0010483264923095703,
+        "proxy_sum": 0.049421999999999994,
+        "delta_per_proxy": 0.021211737532062045
+      },
+      {
+        "role": "mlp_up_gate",
+        "layers": [
+          14,
+          32,
+          52
+        ],
+        "delta_kld": 0.0011578947305679321,
+        "proxy_sum": 0.079705,
+        "delta_per_proxy": 0.014527253378933971
+      },
+      {
+        "role": "mlp_down",
+        "layers": [
+          14,
+          32,
+          52
+        ],
+        "delta_kld": 0.00040179118514060974,
+        "proxy_sum": 0.06221600000000001,
+        "delta_per_proxy": 0.006458004133030245
+      },
+      {
+        "role": "attn_kv",
+        "layers": [
+          15,
+          31,
+          51
+        ],
+        "delta_kld": 0.0012288279831409454,
+        "proxy_sum": 0.047754,
+        "delta_per_proxy": 0.025732461849079565
+      },
+      {
+        "role": "attn_qo",
+        "layers": [
+          15,
+          31,
+          51
+        ],
+        "delta_kld": 0.0013690479099750519,
+        "proxy_sum": 0.04857,
+        "delta_per_proxy": 0.02818710953211966
+      }
+    ],
+    "pooled_fit": {
+      "role_weights_empirical": {
+        "ssm_in": 0.11060051537274729,
+        "ssm_gate": 2.6955518488385066,
+        "ssm_out": 2.2972019123757486,
+        "mlp_up_gate": 0.4477586855706035,
+        "mlp_down": 0.3107458531125245,
+        "attn_kv": 8.0,
+        "attn_qo": 1.0
+      },
+      "role_vals": {
+        "ssm_in": 5.348255172066274e-05,
+        "ssm_gate": 0.0013034748589133313,
+        "ssm_out": 0.0011108467232487681,
+        "mlp_up_gate": 0.00021652048345975914,
+        "mlp_down": 0.00015026585640275607,
+        "attn_kv": 0.003906338956009374,
+        "attn_qo": 0.0004835651221010603
+      },
+      "sensitivity_metric": "delta_per_param",
+      "clip_range": [
+        0.1,
+        8.0
+      ],
+      "bucket_rel": {},
+      "depth_log_slope": 0.0,
+      "depth_points": [],
+      "n_swaps": 7
+    },
+    "depth_probe_swaps": [
+      {
+        "role": "ssm_in",
+        "bucket": "early",
+        "layer": 14,
+        "delta_kld": -0.0002804212272167206,
+        "delta_per_proxy": -0.05414582491151199
+      },
+      {
+        "role": "ssm_in",
+        "bucket": "mid",
+        "layer": 33,
+        "delta_kld": 0.0005572699010372162,
+        "delta_per_proxy": 0.06403193163704655
+      },
+      {
+        "role": "ssm_in",
+        "bucket": "late",
+        "layer": 52,
+        "delta_kld": 0.00032584741711616516,
+        "delta_per_proxy": 0.057327131793836236
+      },
+      {
+        "role": "ssm_gate",
+        "bucket": "early",
+        "layer": 14,
+        "delta_kld": -0.0004036314785480499,
+        "delta_per_proxy": -0.16125908052259286
+      },
+      {
+        "role": "ssm_gate",
+        "bucket": "mid",
+        "layer": 33,
+        "delta_kld": 0.001878451555967331,
+        "delta_per_proxy": 0.9525616409570644
+      },
+      {
+        "role": "ssm_gate",
+        "bucket": "late",
+        "layer": 52,
+        "delta_kld": 0.00025152787566185,
+        "delta_per_proxy": 0.07580707524468051
+      },
+      {
+        "role": "ssm_out",
+        "bucket": "early",
+        "layer": 14,
+        "delta_kld": 0.00013453513383865356,
+        "delta_per_proxy": 0.010287920305777591
+      },
+      {
+        "role": "ssm_out",
+        "bucket": "mid",
+        "layer": 33,
+        "delta_kld": 0.0006274096667766571,
+        "delta_per_proxy": 0.0276039274396875
+      },
+      {
+        "role": "ssm_out",
+        "bucket": "late",
+        "layer": 52,
+        "delta_kld": 0.00044175609946250916,
+        "delta_per_proxy": 0.03244389684654151
+      },
+      {
+        "role": "mlp_up_gate",
+        "bucket": "early",
+        "layer": 14,
+        "delta_kld": -0.00021801888942718506,
+        "delta_per_proxy": -0.007051291743820468
+      },
+      {
+        "role": "mlp_up_gate",
+        "bucket": "mid",
+        "layer": 32,
+        "delta_kld": -0.00038666650652885437,
+        "delta_per_proxy": -0.014185432039359248
+      },
+      {
+        "role": "mlp_up_gate",
+        "bucket": "late",
+        "layer": 52,
+        "delta_kld": 0.0013660266995429993,
+        "delta_per_proxy": 0.06345348845889072
+      },
+      {
+        "role": "mlp_down",
+        "bucket": "early",
+        "layer": 14,
+        "delta_kld": 0.0002057887613773346,
+        "delta_per_proxy": 0.009928535792798504
+      },
+      {
+        "role": "mlp_down",
+        "bucket": "mid",
+        "layer": 32,
+        "delta_kld": -6.813183426856995e-05,
+        "delta_per_proxy": -0.003191186616794845
+      },
+      {
+        "role": "mlp_down",
+        "bucket": "late",
+        "layer": 52,
+        "delta_kld": 0.0007035061717033386,
+        "delta_per_proxy": 0.0349325275189105
+      },
+      {
+        "role": "attn_kv",
+        "bucket": "early",
+        "layer": 15,
+        "delta_kld": -0.0005763247609138489,
+        "delta_per_proxy": -0.03712715073850731
+      },
+      {
+        "role": "attn_kv",
+        "bucket": "mid",
+        "layer": 31,
+        "delta_kld": 0.0008503645658493042,
+        "delta_per_proxy": 0.057445420918010144
+      },
+      {
+        "role": "attn_kv",
+        "bucket": "late",
+        "layer": 51,
+        "delta_kld": 0.0008141957223415375,
+        "delta_per_proxy": 0.04671767973040725
+      },
+      {
+        "role": "attn_qo",
+        "bucket": "early",
+        "layer": 15,
+        "delta_kld": -0.00013857707381248474,
+        "delta_per_proxy": -0.01741136748492081
+      },
+      {
+        "role": "attn_qo",
+        "bucket": "mid",
+        "layer": 31,
+        "delta_kld": 0.0005135126411914825,
+        "delta_per_proxy": 0.021289910497159305
+      },
+      {
+        "role": "attn_qo",
+        "bucket": "late",
+        "layer": 51,
+        "delta_kld": 0.0007851161062717438,
+        "delta_per_proxy": 0.04760876273553719
+      }
+    ],
+    "depth_fit": {
+      "bucket_rel": {
+        "early": -0.8178224839058855,
+        "mid": 1.0,
+        "late": 1.1753362602995165
+      },
+      "depth_log_slope": 0.5200397077676734,
+      "depth_points": [
+        [
+          0.5102040816326531,
+          1.0
+        ],
+        [
+          0.820861678004535,
+          1.1753362602995165
+        ]
+      ]
+    },
+    "role_weight_fit": "pooled 3-layer per-role swaps; v6 uses per-parameter KLD sensitivity delta_kld/(params/1e8) when family_calibration=True and params_weight_power=1.0, median=1.0, clipped [0.10, 8.0]; legacy delta/proxy_sum fit retained under legacy_role_weights_delta_per_proxy",
+    "depth_fit_method": "single-layer per-bucket swaps; mid=1.0, late slope 0.52 log/u; edge anchors retained",
+    "n_docs": 32,
+    "role_swap_kld": [
+      {
+        "role": "ssm_in",
+        "bucket": "pooled",
+        "layer": [
+          14,
+          33,
+          52
+        ],
+        "delta_kld": 8.412078022956848e-05,
+        "delta_per_proxy": 0.004299334571683966,
+        "delta_per_param": 5.348255172066274e-05
+      },
+      {
+        "role": "ssm_gate",
+        "bucket": "pooled",
+        "layer": [
+          14,
+          33,
+          52
+        ],
+        "delta_kld": 0.0012301132082939148,
+        "delta_per_proxy": 0.1578484804688714,
+        "delta_per_param": 0.0013034748589133313
+      },
+      {
+        "role": "ssm_out",
+        "bucket": "pooled",
+        "layer": [
+          14,
+          33,
+          52
+        ],
+        "delta_kld": 0.0010483264923095703,
+        "delta_per_proxy": 0.021211737532062045,
+        "delta_per_param": 0.0011108467232487681
+      },
+      {
+        "role": "mlp_up_gate",
+        "bucket": "pooled",
+        "layer": [
+          14,
+          32,
+          52
+        ],
+        "delta_kld": 0.0011578947305679321,
+        "delta_per_proxy": 0.014527253378933971,
+        "delta_per_param": 0.00021652048345975914
+      },
+      {
+        "role": "mlp_down",
+        "bucket": "pooled",
+        "layer": [
+          14,
+          32,
+          52
+        ],
+        "delta_kld": 0.00040179118514060974,
+        "delta_per_proxy": 0.006458004133030245,
+        "delta_per_param": 0.00015026585640275607
+      },
+      {
+        "role": "attn_kv",
+        "bucket": "pooled",
+        "layer": [
+          15,
+          31,
+          51
+        ],
+        "delta_kld": 0.0012288279831409454,
+        "delta_per_proxy": 0.025732461849079565,
+        "delta_per_param": 0.003906338956009374
+      },
+      {
+        "role": "attn_qo",
+        "bucket": "pooled",
+        "layer": [
+          15,
+          31,
+          51
+        ],
+        "delta_kld": 0.0013690479099750519,
+        "delta_per_proxy": 0.02818710953211966,
+        "delta_per_param": 0.0004835651221010603
+      }
+    ]
+  },
+  "family_calibration": true,
+  "role_weights_note": "v6: when family_calibration=True and params_weight_power=1.0, role weights are fitted from per-parameter KLD sensitivity delta_kld/(params/1e8) on the pooled 3-layer role-swap probe, normalized to median 1.0 and clipped [0.1, 8.0]. This avoids double-counting small raw proxy sums (v5 gave ssm_gate 3.0 from delta/proxy_sum and over-funded 3.5-5.0 bpw cells). attn_kv 8.00x (clipped), ssm_gate 2.70x, ssm_out 2.30x, attn_qo 1.00x, mlp_up_gate 0.45x, mlp_down 0.31x, ssm_in 0.11x. Trunk allowed bits capped to {2.0,2.5} mid and {2.5} edge: allowing 3.0 caused the DP to upgrade high-weight roles and compensate with 103-122 2.0-bit cells (v4/v5 evidence: 3.0 upgrades cost more KLD than the extra 2.0 cuts), whereas the empirical probe supports taking the ~185 MB trunk savings cleanly from ssm_in/mlp_down/mlp_up_gate 2.0-bit cells. Role floors keep attn_kv/attn_qo/ssm_gate/ssm_out >= 2.5 bpw.",
+  "objective": {
+    "mode": "additive",
+    "note": "KLD proxy is additive calibrated error; Stage 1 compounding-kappa DP over-concentrated 2.0-bit allocations (KLD256 0.0817 vs P1b 0.0664)."
+  },
+  "compile_notes": "Phase 4A allocation (v6, external review fix): additive global DP over params-weighted calibrated P1 proxy errors times per-parameter KLD-sensitivity role weights; trunk allowed bits capped {2.0,2.5} mid and {2.5} edge; edge layers 0-4/59-63 keep 2.5 bpw; savings taken from low-sensitivity ssm_in/mlp_down (and some mlp_up_gate) middle-layer 2.0-bit cells (~50 tensors); attn_kv/attn_qo/ssm_gate/ssm_out stay >=2.5 bpw; lm_head inside DP with >=6 floor; target resident <=8.44 GB. Stage 1 v2 (probe-compounding) KLD256 0.08166; v3 (family calibration, unweighted) 0.07052; v4 (params-weighted, uniform roles) 0.06894 (rejected); v5 (delta/proxy_sum role weights) evaluated at 0.07975 KLD256 and rejected as ablation.",
+  "stage1_validation": {
+    "v2_kld256_mean": 0.0816580057144165,
+    "v2_pass": "rejected",
+    "v3_kld256_mean": 0.07051703333854675,
+    "v3_top1": 0.8923280423280423,
+    "v3_micro": 15,
+    "v3_cap50_total": 43,
+    "v3_wt2_ppl": null,
+    "v3_code_ppl": null,
+    "v3_pass": "superseded: unweighted family DP underweights large MLP, KLD too high vs P1b",
+    "v4_kld256_mean": 0.0689435824751854,
+    "v4_kld256_top1": 0.8931216931216931,
+    "v4_wt2_ppl": 6.299,
+    "v4_code_ppl": 2.2667,
+    "v4_micro": 15,
+    "v4_cap50_total": 41,
+    "v4_resident_gb": 8.4368,
+    "v4_pass": "rejected: params-weighted uniform-role DP cut attn_kv/ssm_gate cells; KLD256 0.06894 worse than P1b 0.06643",
+    "v5_kld256_mean": 0.07975297421216965,
+    "v5_kld256_top1": 0.8870370370370371,
+    "v5_wt2_ppl": 6.3253,
+    "v5_code_ppl": 2.2791,
+    "v5_micro": 16,
+    "v5_cap50_total": 42,
+    "v5_resident_gb": 8.4378,
+    "v5_speed_kv8_tok_s": 17.97,
+    "v5_speed_kv4_tok_s": 18.48,
+    "v5_pass": "rejected ablation: delta/proxy_sum role weights double-counted small raw proxy sums; KLD256 0.07975 much worse than P1b 0.06643. Speed eval now fixed (warmup, stop_conditions=[], decode-only, actual 512 tokens).",
+    "v6_kld256_mean": 0.06800297647714615,
+    "v6_kld256_top1": 0.8918871252204585,
+    "v6_kld574_mean": 0.07268793880939484,
+    "v6_kld574_top1": 0.9010319407273331,
+    "v6_wt2_ppl": 6.2766,
+    "v6_code_ppl": 2.262,
+    "v6_micro": 16,
+    "v6_cap50_total": 43,
+    "v6_resident_gb": 8.4378,
+    "v6_speed_kv8_tok_s": 17.9,
+    "v6_speed_kv4_tok_s": 18.3,
+    "v6_pass": "Stage 1 winner; matched 574-doc KLD 0.07269 slightly above P1b 0.07224 before OnQ-Scale"
+  },
+  "phase4_final": {
+    "stage1": {
+      "model": "EXL3 27B 2.5 P4v6 Stage 1",
+      "resident_gb": 8.4378,
+      "file_gb_excl_mtp": 10.9806,
+      "trunk_bpw_nonembed": 2.6343,
+      "wt2_ppl": 6.2766,
+      "code_ppl": 2.262,
+      "micro20": "16/20",
+      "cap50": "43/50 (gsm 24, py 19)",
+      "kld256_mean": 0.06800297647714615,
+      "kld256_p99_9": 2.601290702819824,
+      "kld256_top1": 0.8918871252204585,
+      "kld574_mean": 0.07268793880939484,
+      "kld574_p99_9": 4.100494861602783,
+      "kld574_top1": 0.9010319407273331,
+      "speed_kv8_tok_s": 17.9,
+      "speed_kv4_tok_s": 18.3,
+      "speed_kvfp16_tok_s": 17.9
+    },
+    "onq": {
+      "model": "EXL3 27B 2.5 P4v6 +OnQ-Scale (step48, alpha=0.5)",
+      "gate_passed": true,
+      "selected_checkpoint": "step48",
+      "selected_alpha": 0.5,
+      "heldout_before_mean": 0.09724,
+      "heldout_after_mean": 0.09588,
+      "heldout_mean_rel_drop": 0.01394248868047749,
+      "heldout_p99_9_before": 5.562775135040283,
+      "heldout_p99_9_after": 5.589626789093018,
+      "heldout_p99_9_rel_change": 0.0048,
+      "heldout_top1_before": 0.9062,
+      "heldout_top1_after": 0.909082435791218,
+      "domain_regression_tol": 0.02,
+      "require_all_domains_drop": false,
+      "resident_gb": 8.4378,
+      "file_gb_excl_mtp": 10.9806,
+      "wt2_ppl": 6.2794,
+      "code_ppl": 2.2641,
+      "micro20": "16/20",
+      "cap50": "43/50 (gsm 24, py 19)",
+      "kld256_mean": 0.06607288122177124,
+      "kld256_p99_9": 2.4583330154418945,
+      "kld256_top1": 0.8935626102292769,
+      "kld574_mean": 0.06986820697784424,
+      "kld574_p99_9": 3.9951376914978027,
+      "kld574_top1": 0.9045652413104825,
+      "speed_kv8_tok_s": 17.93,
+      "speed_kv4_tok_s": 18.01,
+      "speed_kvfp16_tok_s": 18.12,
+      "stock_verify": {
+        "custom_keys": [],
+        "recurrent_dtype": "torch.float32",
+        "recurrent_state_layers": 48,
+        "forward_ok": true
+      },
+      "vs_p1b_kld574_pct_improvement": 3.28,
+      "vs_p1b_kld256_pct_improvement": 0.54,
+      "vs_nariq25_kld574_pct_improvement": 49.7
+    }
+  },
+  "params_weight_power": 1.0,
+  "params_weight_note": "Tensor proxy error is weighted by parameter count (e_output ~ e_rel * params) so the global DP minimises total weight-error contribution rather than unweighted per-tensor error. P1 uniform-2.5 (KLD256 0.05879) vs P1b calibration-only recipe (0.06643) showed unweighted family calibration over-allocates bits to tiny tensors (k/v at 4-6 bpw) and starves large MLP tensors.",
+  "p1_reference": {
+    "uniform_2_5_trunk_kld256_mean": 0.05879414454102516,
+    "uniform_2_5_trunk_resident_gb": 8.6223,
+    "note": "P1 uniform2.5 head6 exceeds 8.44 GB cap but anchors KLD/proxy calibration"
+  }
+}
