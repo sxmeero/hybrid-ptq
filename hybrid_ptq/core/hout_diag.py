@@ -1803,11 +1803,32 @@ def capture_hout_diag_from_hf(
         if "position_ids" in params and pos_ids is not None:
             kwargs["position_ids"] = pos_ids
         if "attention_mask" in params:
-            is_linear_layer = getattr(layer, "layer_type", None) == "linear_attention" or hasattr(
-                layer, "linear_attn"
+            layer_type = getattr(layer, "layer_type", None)
+            is_linear_layer = layer_type == "linear_attention" or hasattr(layer, "linear_attn")
+            # Transformers >=5.26 Qwen4Exp/Qwen4Moe layers expect a cumulative-count compression
+            # mask (shape [B, T+1]) from create_compression_mask; 5.24 expects a 4-D causal mask.
+            is_qwen4_compressed = (
+                layer_type == "indexed_attention"
+                or "conv_mask" in params
+                or getattr(text_cfg, "model_type", "")
+                in ("qwen4_exp", "qwen4_moe", "qwen4_exp_text", "qwen4_moe_text")
             )
-            if is_linear_layer:
-                # 2-D all-ones valid mask for linear/GDN layers; full causal 4-D mask for attention.
+            create_comp_mask = None
+            if is_qwen4_compressed:
+                try:
+                    from transformers.masking_utils import create_compression_mask as _ccm
+
+                    create_comp_mask = _ccm
+                except ImportError:
+                    create_comp_mask = None
+            if create_comp_mask is not None:
+                kwargs["attention_mask"] = create_comp_mask(
+                    config=text_cfg,
+                    inputs_embeds=x_dev,
+                    attention_mask=None,
+                    cache=None,
+                )
+            elif is_linear_layer:
                 kwargs["attention_mask"] = (
                     _compute_causal_mask_4d(seq_t, x_dev.device, x_dev.dtype)
                     if "conv_mask" in params
