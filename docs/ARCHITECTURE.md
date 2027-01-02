@@ -13,17 +13,24 @@
 
 | Path | Role |
 | --- | --- |
-| `hybrid_ptq/cli.py` | Unified CLI (`compile`, `calibrate`, `convert`, `recover`, `export`, `eval`) |
-| `hybrid_ptq/core/vram_compiler.py` | Global VRAM DP bit allocator + EXL3 YAML recipe generator |
+| `hybrid_ptq/cli.py` | Unified CLI (`compile`, `calibrate`, `convert`, `recover`, `export`, `eval`, `inspect-hf`, `build-calib`, `verify-docs`, `qa`) |
+| `hybrid_ptq/core/vram_compiler.py` | Global VRAM SuperTensor DP bit allocator + EXL3 YAML recipe generator |
 | `hybrid_ptq/core/calibrate.py` | Deterministic lock, 1-file FIFO Hessian loader, quantized-base role swaps, `fit-prior` |
-| `hybrid_ptq/core/convert_exl3.py` | Deterministic stock ExLlamaV3 `v1.7.6` conversion wrapper (`-mb 5`, `-hb >= 6`) |
+| `hybrid_ptq/core/calib_builder.py` | Disjoint train/selection/lockbox calibration split builder (`build-calib`) |
+| `hybrid_ptq/core/preflight.py` | Weightless HF config/tokenizer/safetensors preflight inspector (`inspect-hf`) |
+| `hybrid_ptq/core/hout_diag.py` | 24 GB-safe streaming `hout_diag` empirical Fisher capture & schema validator |
+| `hybrid_ptq/core/convert_exl3.py` | Deterministic stock ExLlamaV3 `v1.7.6+` conversion wrapper (`--online` / streamed) |
+| `hybrid_ptq/core/tbptt_cache.py` | Immutable `SnapshotHybridCache` + HF 5.x `GradientCheckpointingLayer` context manager |
+| `hybrid_ptq/core/moe_autograd.py` | Tiled routed-expert EXL3 autograd (`--e-chunk`) & sparse-masked expert AdamW |
 | `hybrid_ptq/core/onq_trainer.py` | 24 GB frozen-trellis `OnQ-Scale` recovery (`suh_mult`, `svh`, norms; `use_reentrant=False`) |
-| `hybrid_ptq/core/accept_gate.py` | Multi-domain + `p99.9` + top-1 accept gate with `{1.0, 0.75, 0.5}` alpha-blend fallback |
+| `hybrid_ptq/core/accept_gate.py` | Strict multi-domain gate + Lockbox Cluster-Bootstrap Gate v2 (`--calib-lockbox`) |
 | `hybrid_ptq/core/export_stock.py` | Zero-overhead `.suh` fold, accounting report, and stock ExLlamaV3 load verification |
 | `hybrid_ptq/core/fp32_state.py` | Enforces and verifies FP32 recurrent state across all GDN layers |
 | `hybrid_ptq/core/kld_utils.py` | Chunked logprob scoring and multi-domain / per-document KLD computation |
 | `hybrid_ptq/core/eval_suite.py` | Unified eval harness (WT2, Code, `micro20`, untruncated `cap50`, KLD, cold-prefill/decode speed) |
-| `hybrid_ptq/core/qwen4_*.py` | Qwen4-35B-A3B clean 64×2048 Hessian capture/unpack, stock conversion, teacher targets, and frozen-expert `OnQ-Scale` |
+| `hybrid_ptq/core/verify_docs.py` | Automated documentation, version-sync, and manifest consistency verifier (`verify-docs`) |
+| `hybrid_ptq/core/qwen4_*.py` | Qwen4-35B-A3B online/precomputed conversion, teacher targets, and routed-expert `OnQ-Scale` v2 |
+| `hybrid_ptq/qa/` | Live EXL3 runtime QA verification suite (`hybrid-ptq qa`) |
 | `hybrid_ptq/adapters/` | Family adapters (`base.py`, `safetensors_shapes.py`, `qwen3_hybrid.py`, `qwen4_moe.py`) |
 | `hybrid_ptq/priors/` | Scale-invariant family prior JSONs (`qwen3_hybrid.json`, `qwen4_moe.json`) |
 

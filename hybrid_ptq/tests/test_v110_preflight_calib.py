@@ -451,6 +451,7 @@ class TestPreflightInspectHfDir(unittest.TestCase):
         )
         proc = subprocess.run(
             [sys.executable, "-c", code],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,

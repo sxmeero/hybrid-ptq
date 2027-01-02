@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -31,6 +31,14 @@ def strict_gate(
     a_p999 = float(after["pooled"]["p99_9"])
     b_max = float(before["pooled"].get("max", 0.0))
     a_max = float(after["pooled"].get("max", 0.0))
+    p99_9_tol_f = float(p99_9_tol)
+    if not math.isfinite(p99_9_tol_f) or p99_9_tol_f < 0.0:
+        raise ValueError(f"p99_9_tol must be finite and >= 0, got {p99_9_tol!r}")
+    domain_reg_tol_f = float(domain_regression_tol)
+    if not math.isfinite(domain_reg_tol_f) or domain_reg_tol_f < 0.0:
+        raise ValueError(
+            f"domain_regression_tol must be finite and >= 0, got {domain_regression_tol!r}"
+        )
     min_rel_drop_f = float(min_rel_drop)
     if not math.isfinite(min_rel_drop_f) or min_rel_drop_f < 0.0:
         raise ValueError(f"min_rel_drop must be finite and >= 0, got {min_rel_drop!r}")
@@ -268,6 +276,11 @@ def _normalize_doc_list(
         else:
             is_long = False
 
+        raw_hash = entry.get("content_sha256")
+        content_sha256 = (
+            raw_hash.strip() if isinstance(raw_hash, str) and raw_hash.strip() else None
+        )
+
         out[doc_id] = {
             "doc_id": doc_id,
             "domain": domain,
@@ -275,6 +288,7 @@ def _normalize_doc_list(
             "kl_sum": kl_sum,
             "has_is_long": has_is_long,
             "is_long": is_long,
+            "content_sha256": content_sha256,
         }
     return out
 
@@ -585,6 +599,7 @@ def lockbox_gate_v2(
     max_domain_upper_ci: float = 0.05,
     min_docs: int = 1,
     require_long_drop: bool = False,
+    require_all_domains_drop: bool = False,
 ) -> dict[str, Any]:
     """Evaluate Lockbox Cluster-Bootstrap Gate v2 over paired document KL records."""
     min_rel_drop_f = _require_finite_float(min_rel_drop, "min_rel_drop")
@@ -609,14 +624,18 @@ def lockbox_gate_v2(
     p999_valid = math.isfinite(b_p999) and b_p999 >= 0.0 and math.isfinite(a_p999) and a_p999 >= 0.0
     p999_rel_change = (a_p999 - b_p999) / max(b_p999, 1e-12) if p999_valid else float("nan")
 
+    if require_all_domains_drop:
+        domain_point_ok = bool(all(st["point_rel_change"] < 0.0 for st in boot["domains"].values()))
+    else:
+        domain_point_ok = bool(
+            all(st["point_rel_change"] <= max_dom_pt_f + 1e-12 for st in boot["domains"].values())
+        )
     checks: dict[str, bool] = {
         "min_docs_ok": bool(boot["n_docs"] >= min_docs_i),
         "pooled_ci_ok": bool(boot["pooled"]["upper_ci"] < 0.0),
         "pooled_rel_drop_ok": bool(boot["pooled"]["rel_drop"] >= min_rel_drop_f),
         "p99_9_ok": bool(p999_valid and p999_rel_change <= max_p999_f + 1e-12),
-        "domain_point_ok": bool(
-            all(st["point_rel_change"] <= max_dom_pt_f + 1e-12 for st in boot["domains"].values())
-        ),
+        "domain_point_ok": domain_point_ok,
         "domain_upper_ci_ok": bool(
             all(st["upper_95_ci"] <= max_dom_ci_f + 1e-12 for st in boot["domains"].values())
         ),
@@ -642,6 +661,7 @@ def lockbox_gate_v2(
             "max_domain_upper_ci": max_dom_ci_f,
             "min_docs": min_docs_i,
             "require_long_drop": bool(require_long_drop),
+            "require_all_domains_drop": bool(require_all_domains_drop),
         },
     }
 
@@ -670,8 +690,26 @@ def select_winner_then_lockbox(
             f"Selection and Lockbox splits must be strictly disjoint "
             f"({len(overlap)} overlapping doc_id(s), e.g. {overlap[:5]})"
         )
+    sel_hashes = {
+        entry["content_sha256"]
+        for entry in sel_before_map.values()
+        if entry.get("content_sha256") is not None
+    }
+    lock_hashes = {
+        entry["content_sha256"]
+        for entry in lock_before_map.values()
+        if entry.get("content_sha256") is not None
+    }
+    hash_overlap = sorted(sel_hashes & lock_hashes)
+    if hash_overlap:
+        raise ValueError(
+            f"Selection and Lockbox splits must be strictly disjoint by content "
+            f"({len(hash_overlap)} overlapping content_sha256 fingerprint(s), "
+            f"e.g. {hash_overlap[:3]})"
+        )
 
     ranking: list[dict[str, Any]] = []
+    any_has_selection_gate = False
     for idx, cand in enumerate(selection_candidates):
         if not isinstance(cand, dict) or "selection_docs_after" not in cand:
             raise ValueError(
@@ -683,6 +721,11 @@ def select_winner_then_lockbox(
         b_mean, a_mean, rel_change = _ratio_of_means_point(
             float(paired["b_sums"].sum()), float(paired["a_sums"].sum()), total_tok
         )
+        sel_gate = cand.get("selection_gate")
+        sel_gate_passed: bool | None = None
+        if isinstance(sel_gate, Mapping) and "passed" in sel_gate:
+            any_has_selection_gate = True
+            sel_gate_passed = bool(sel_gate["passed"])
         ranking.append(
             {
                 "index": idx,
@@ -691,12 +734,38 @@ def select_winner_then_lockbox(
                 "after_mean": a_mean,
                 "rel_change": rel_change,
                 "rel_drop": -rel_change,
+                "selection_gate_passed": sel_gate_passed,
             }
         )
 
     ranking.sort(key=lambda r: (-r["rel_drop"], r["label"], r["index"]))
-    n_finalists = min(max_finalists_i, len(ranking))
-    finalist_ranks = ranking[:n_finalists]
+    if any_has_selection_gate:
+        eligible = [r for r in ranking if r["selection_gate_passed"] is not False]
+    else:
+        eligible = list(ranking)
+
+    if not eligible:
+        top = ranking[0]
+        return {
+            "passed": False,
+            "reason": "no_candidates_passed_selection_gate",
+            "selected_winner": {
+                "index": top["index"],
+                "label": top["label"],
+                "before_mean": top["before_mean"],
+                "after_mean": top["after_mean"],
+                "selection_rel_change": top["rel_change"],
+                "selection_rel_drop": top["rel_drop"],
+            },
+            "n_finalists": 0,
+            "holm": None,
+            "lockbox_gate": None,
+            "finalist_results": [],
+            "selection_ranking": ranking,
+        }
+
+    n_finalists = min(max_finalists_i, len(eligible))
+    finalist_ranks = eligible[:n_finalists]
 
     lk = dict(lockbox_kwargs or {})
     if "n_finalists" in lk:

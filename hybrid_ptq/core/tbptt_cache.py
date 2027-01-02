@@ -23,12 +23,27 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch
+    import torch.nn as nn
+
+
+def _torch():
+    import torch
+
+    return torch
+
+
+def _nn():
+    import torch.nn as nn
+
+    return nn
+
 
 __all__ = [
     "allow_snapshot_cache_with_checkpointing",
@@ -50,6 +65,7 @@ def _require_int_ge(value: Any, minimum: int, name: str) -> int:
 
 
 def _require_tensor(value: Any, name: str) -> torch.Tensor:
+    torch = _torch()
     if not isinstance(value, torch.Tensor):
         raise ValueError(f"{name} must be a torch.Tensor, got {type(value).__name__}")
     return value
@@ -57,6 +73,7 @@ def _require_tensor(value: Any, name: str) -> torch.Tensor:
 
 def _tensor_digest(tensor: torch.Tensor) -> str:
     """Compute a SHA-256 hex digest covering shape, dtype, and raw bitwise bytes."""
+    torch = _torch()
     h = hashlib.sha256()
     h.update(f"{tuple(tensor.shape)}|{tensor.dtype}|".encode("ascii"))
     cpu_t = tensor.detach().to(device="cpu").contiguous()
@@ -70,6 +87,7 @@ def _tensor_digest(tensor: torch.Tensor) -> str:
 
 
 def _clone_recurrent_fp32(tensor: torch.Tensor, label: str) -> torch.Tensor:
+    torch = _torch()
     t = _require_tensor(tensor, label)
     if not t.is_floating_point():
         raise ValueError(f"recurrent state {label} must be floating-point, got {t.dtype}")
@@ -84,6 +102,7 @@ def _clone_detached(tensor: torch.Tensor, label: str) -> torch.Tensor:
 
 
 def _normalize_token_ids(tensor: torch.Tensor, label: str) -> torch.Tensor:
+    torch = _torch()
     t = _require_tensor(tensor, label)
     if t.is_floating_point() or t.is_complex() or t.dtype == torch.bool:
         raise ValueError(f"{label} must have an integer token-id dtype, got {t.dtype}")
@@ -113,6 +132,32 @@ def _normalize_layer_dict(
             out[idx] = _clone_recurrent_fp32(v, f"{name}[{idx}]")
         else:
             out[idx] = _clone_detached(v, f"{name}[{idx}]")
+    return out
+
+
+def _normalize_state_slot_dict(
+    raw: Mapping[tuple[int, int], torch.Tensor] | None,
+    name: str,
+    *,
+    force_fp32_finite: bool = False,
+) -> dict[tuple[int, int], torch.Tensor]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            f"{name} must be a mapping of (layer_idx, state_idx) -> Tensor, "
+            f"got {type(raw).__name__}"
+        )
+    out: dict[tuple[int, int], torch.Tensor] = {}
+    for k, v in raw.items():
+        if not isinstance(k, tuple) or len(k) != 2:
+            raise ValueError(f"{name} key must be (layer_idx, state_idx), got {k!r}")
+        li = _require_int_ge(k[0], 0, f"{name} layer_idx")
+        si = _require_int_ge(k[1], 0, f"{name} state_idx")
+        if force_fp32_finite:
+            out[(li, si)] = _clone_recurrent_fp32(v, f"{name}[({li}, {si})]")
+        else:
+            out[(li, si)] = _clone_detached(v, f"{name}[({li}, {si})]")
     return out
 
 
@@ -160,6 +205,7 @@ def _extract_tensor_map_from_container(obj: Any, name: str) -> dict[int, torch.T
 
 
 def _extract_optional_single_tensor(obj: Any, name: str) -> torch.Tensor | None:
+    torch = _torch()
     if obj is None:
         return None
     if isinstance(obj, torch.Tensor):
@@ -181,6 +227,31 @@ def _extract_optional_single_tensor(obj: Any, name: str) -> torch.Tensor | None:
     raise ValueError(f"unsupported type for {name}: {type(obj).__name__}")
 
 
+def _extract_indexed_states(raw: Any, label: str) -> dict[int, torch.Tensor]:
+    """Extract ``{state_idx: Tensor}`` from HF 5.x dicts, sequences, or single tensors."""
+    torch = _torch()
+    out: dict[int, torch.Tensor] = {}
+    if raw is None:
+        return out
+    if isinstance(raw, torch.Tensor):
+        out[0] = raw
+        return out
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            if v is None:
+                continue
+            s_idx = int(k) if (isinstance(k, str) and k.isdigit()) else _require_int_ge(k, 0, label)
+            out[s_idx] = _require_tensor(v, f"{label}[{s_idx}]")
+        return out
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        for s_idx, v in enumerate(raw):
+            if v is None:
+                continue
+            out[s_idx] = _require_tensor(v, f"{label}[{s_idx}]")
+        return out
+    return out
+
+
 def _extract_from_layers(
     layers: Any,
 ) -> tuple[
@@ -189,15 +260,33 @@ def _extract_from_layers(
     dict[int, torch.Tensor],
     dict[int, torch.Tensor],
     dict[int, torch.Tensor],
+    dict[tuple[int, int], torch.Tensor],
+    dict[tuple[int, int], torch.Tensor],
+    dict[int, torch.Tensor],
+    dict[int, torch.Tensor],
 ]:
-    """Extract KV, recurrent, conv, and indexer tensors from Transformers 5.x ``cache.layers``."""
+    """Extract KV, recurrent, conv (all state_idx slots), and QSA indexer/compression states from HF 5.x ``cache.layers``."""
     keys_map: dict[int, torch.Tensor] = {}
     vals_map: dict[int, torch.Tensor] = {}
     rec_map: dict[int, torch.Tensor] = {}
     conv_map: dict[int, torch.Tensor] = {}
     idx_map: dict[int, torch.Tensor] = {}
+    extra_rec_map: dict[tuple[int, int], torch.Tensor] = {}
+    extra_conv_map: dict[tuple[int, int], torch.Tensor] = {}
+    idx_pos_map: dict[int, torch.Tensor] = {}
+    comp_tail_map: dict[int, torch.Tensor] = {}
     if not isinstance(layers, Sequence) or isinstance(layers, (str, bytes)):
-        return keys_map, vals_map, rec_map, conv_map, idx_map
+        return (
+            keys_map,
+            vals_map,
+            rec_map,
+            conv_map,
+            idx_map,
+            extra_rec_map,
+            extra_conv_map,
+            idx_pos_map,
+            comp_tail_map,
+        )
 
     for pos, layer in enumerate(layers):
         if layer is None:
@@ -212,40 +301,74 @@ def _extract_from_layers(
         if v is not None:
             vals_map[layer_idx] = _require_tensor(v, f"layers[{layer_idx}].values")
 
-        rec = _attr_or_item(layer, "recurrent_state")
-        if rec is None:
-            rec = _attr_or_item(layer, "ssm_state")
-        if rec is None:
-            recs = _attr_or_item(layer, "recurrent_states")
-            if isinstance(recs, Sequence) and not isinstance(recs, (str, bytes)) and recs:
-                rec = recs[0]
-        if rec is not None:
-            rec_map[layer_idx] = _require_tensor(rec, f"layers[{layer_idx}].recurrent_state")
+        rec_single = _attr_or_item(layer, "recurrent_state")
+        if rec_single is None:
+            rec_single = _attr_or_item(layer, "ssm_state")
+        if rec_single is not None:
+            rec_map[layer_idx] = _require_tensor(rec_single, f"layers[{layer_idx}].recurrent_state")
+        recs_by_idx = _extract_indexed_states(
+            _attr_or_item(layer, "recurrent_states"), f"layers[{layer_idx}].recurrent_states"
+        )
+        for s_idx, tensor in recs_by_idx.items():
+            if s_idx == 0:
+                rec_map.setdefault(layer_idx, tensor)
+            else:
+                extra_rec_map[(layer_idx, s_idx)] = tensor
 
-        conv = _attr_or_item(layer, "conv_state")
-        if conv is None:
-            convs = _attr_or_item(layer, "conv_states")
-            if isinstance(convs, Sequence) and not isinstance(convs, (str, bytes)) and convs:
-                conv = convs[0]
-        if conv is not None:
-            conv_map[layer_idx] = _require_tensor(conv, f"layers[{layer_idx}].conv_state")
+        conv_single = _attr_or_item(layer, "conv_state")
+        if conv_single is not None:
+            conv_map[layer_idx] = _require_tensor(conv_single, f"layers[{layer_idx}].conv_state")
+        convs_by_idx = _extract_indexed_states(
+            _attr_or_item(layer, "conv_states"), f"layers[{layer_idx}].conv_states"
+        )
+        for s_idx, tensor in convs_by_idx.items():
+            if s_idx == 0:
+                conv_map.setdefault(layer_idx, tensor)
+            else:
+                extra_conv_map[(layer_idx, s_idx)] = tensor
 
         idx_k = _attr_or_item(layer, "indexer_keys")
         if idx_k is None:
             idx_k = _attr_or_item(layer, "indexer_key_cache")
+        if idx_k is None:
+            comp_states = _attr_or_item(layer, "compressed_states")
+            if isinstance(comp_states, Mapping) and comp_states.get("indexer") is not None:
+                idx_k = comp_states["indexer"]
         if idx_k is not None:
             idx_map[layer_idx] = _require_tensor(idx_k, f"layers[{layer_idx}].indexer_keys")
 
-    return keys_map, vals_map, rec_map, conv_map, idx_map
+        comp_tails = _attr_or_item(layer, "compression_tails")
+        if isinstance(comp_tails, Mapping) and comp_tails.get("indexer") is not None:
+            comp_tail_map[layer_idx] = _require_tensor(
+                comp_tails["indexer"], f"layers[{layer_idx}].compression_tails['indexer']"
+            )
+
+        idx_pos = _attr_or_item(layer, "indexer_position_ids")
+        if idx_pos is not None:
+            idx_pos_map[layer_idx] = _require_tensor(
+                idx_pos, f"layers[{layer_idx}].indexer_position_ids"
+            )
+
+    return (
+        keys_map,
+        vals_map,
+        rec_map,
+        conv_map,
+        idx_map,
+        extra_rec_map,
+        extra_conv_map,
+        idx_pos_map,
+        comp_tail_map,
+    )
 
 
 @dataclass(frozen=True)
 class BoundarySnapshot:
     """Frozen, detached snapshot of all 5 TBPTT boundary states at ``past_len``.
 
-    All ``recurrent_states`` tensors are strictly stored as finite ``torch.float32`` clones.
-    All tensor fields are detached and cloned on construction so subsequent mutations to
-    caller-owned tensors cannot leak into the snapshot.
+    All ``recurrent_states`` and ``extra_recurrent_states`` tensors are strictly stored as
+    finite ``torch.float32`` clones. All tensor fields are detached and cloned on construction
+    so subsequent mutations to caller-owned tensors cannot leak into the snapshot.
     """
 
     recurrent_states: dict[int, torch.Tensor] = field(default_factory=dict)
@@ -257,6 +380,10 @@ class BoundarySnapshot:
     ple_ngram_prefix_ids: torch.Tensor | None = None
     past_len: int = 0
     indexer_compress_ratio: int = 4
+    extra_conv_states: dict[tuple[int, int], torch.Tensor] = field(default_factory=dict)
+    extra_recurrent_states: dict[tuple[int, int], torch.Tensor] = field(default_factory=dict)
+    indexer_position_ids: dict[int, torch.Tensor] = field(default_factory=dict)
+    compression_tails: dict[int, torch.Tensor] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         past_len = _require_int_ge(self.past_len, 0, "past_len")
@@ -283,6 +410,12 @@ class BoundarySnapshot:
             if self.ple_ngram_prefix_ids is None
             else _normalize_token_ids(self.ple_ngram_prefix_ids, "ple_ngram_prefix_ids")
         )
+        extra_conv = _normalize_state_slot_dict(self.extra_conv_states, "extra_conv_states")
+        extra_rec = _normalize_state_slot_dict(
+            self.extra_recurrent_states, "extra_recurrent_states", force_fp32_finite=True
+        )
+        idx_pos = _normalize_layer_dict(self.indexer_position_ids, "indexer_position_ids")
+        comp_tails = _normalize_layer_dict(self.compression_tails, "compression_tails")
         object.__setattr__(self, "past_len", past_len)
         object.__setattr__(self, "indexer_compress_ratio", ratio)
         object.__setattr__(self, "recurrent_states", rec)
@@ -292,6 +425,10 @@ class BoundarySnapshot:
         object.__setattr__(self, "value_cache", vals)
         object.__setattr__(self, "indexer_key_cache", idx_keys)
         object.__setattr__(self, "ple_ngram_prefix_ids", prefix_ids)
+        object.__setattr__(self, "extra_conv_states", extra_conv)
+        object.__setattr__(self, "extra_recurrent_states", extra_rec)
+        object.__setattr__(self, "indexer_position_ids", idx_pos)
+        object.__setattr__(self, "compression_tails", comp_tails)
 
     def fingerprint(self) -> dict[str, str]:
         """Return SHA-256 hex digests for every boundary tensor and scalar offset."""
@@ -305,6 +442,12 @@ class BoundarySnapshot:
             fp[f"recurrent_states.{idx}"] = _tensor_digest(self.recurrent_states[idx])
         for idx in sorted(self.conv_states):
             fp[f"conv_states.{idx}"] = _tensor_digest(self.conv_states[idx])
+        for li, si in sorted(self.extra_conv_states):
+            fp[f"extra_conv_states.{li}.{si}"] = _tensor_digest(self.extra_conv_states[(li, si)])
+        for li, si in sorted(self.extra_recurrent_states):
+            fp[f"extra_recurrent_states.{li}.{si}"] = _tensor_digest(
+                self.extra_recurrent_states[(li, si)]
+            )
         if self.ple_conv_state is not None:
             fp["ple_conv_state"] = _tensor_digest(self.ple_conv_state)
         for idx in sorted(self.key_cache):
@@ -313,6 +456,10 @@ class BoundarySnapshot:
             fp[f"value_cache.{idx}"] = _tensor_digest(self.value_cache[idx])
         for idx in sorted(self.indexer_key_cache):
             fp[f"indexer_key_cache.{idx}"] = _tensor_digest(self.indexer_key_cache[idx])
+        for idx in sorted(self.indexer_position_ids):
+            fp[f"indexer_position_ids.{idx}"] = _tensor_digest(self.indexer_position_ids[idx])
+        for idx in sorted(self.compression_tails):
+            fp[f"compression_tails.{idx}"] = _tensor_digest(self.compression_tails[idx])
         if self.ple_ngram_prefix_ids is not None:
             fp["ple_ngram_prefix_ids"] = _tensor_digest(self.ple_ngram_prefix_ids)
         return fp
@@ -329,6 +476,10 @@ class BoundarySnapshot:
             ple_ngram_prefix_ids=self.ple_ngram_prefix_ids,
             past_len=self.past_len,
             indexer_compress_ratio=self.indexer_compress_ratio,
+            extra_conv_states=self.extra_conv_states,
+            extra_recurrent_states=self.extra_recurrent_states,
+            indexer_position_ids=self.indexer_position_ids,
+            compression_tails=self.compression_tails,
         )
 
 
@@ -345,7 +496,8 @@ def snapshot_from_hf_cache(
     """Extract an immutable ``BoundarySnapshot`` from HF 4.x/5.x or dict/mock caches.
 
     Supports ``DynamicCache``, ``HybridCache``, ``Qwen3_5DynamicCache``, ``Qwen4DynamicCache``,
-    Transformers 5.x ``cache.layers[i].keys/.values``, and plain mapping/mock caches.
+    Transformers 5.x ``cache.layers[i]`` (including dict-keyed ``state_idx`` slots ``0/1/2``
+    and ``indexer_position_ids``), and plain mapping/mock caches.
     Recurrent states are always upcast to ``torch.float32`` and validated finite.
     """
     if hf_cache is None:
@@ -353,9 +505,17 @@ def snapshot_from_hf_cache(
     ratio = _require_int_ge(indexer_compress_ratio, 1, "indexer_compress_ratio")
     ctx_len = _require_int_ge(ple_context_len, 0, "ple_context_len")
 
-    layer_keys, layer_vals, layer_rec, layer_conv, layer_idx_keys = _extract_from_layers(
-        _attr_or_item(hf_cache, "layers")
-    )
+    (
+        layer_keys,
+        layer_vals,
+        layer_rec,
+        layer_conv,
+        layer_idx_keys,
+        layer_extra_rec,
+        layer_extra_conv,
+        layer_idx_pos,
+        layer_comp_tails,
+    ) = _extract_from_layers(_attr_or_item(hf_cache, "layers"))
 
     # Attention KV: prefer non-empty layers (avoids deprecated 5.x properties), fall back to key_cache/value_cache.
     keys = dict(layer_keys)
@@ -388,7 +548,7 @@ def snapshot_from_hf_cache(
     for k, v in layer_conv.items():
         conv.setdefault(k, v)
 
-    # PLE conv state: explicit arg overrides cache attribute.
+    # PLE conv state: explicit arg overrides cache attribute, else mirror single state_idx=1 slot.
     resolved_ple_conv = ple_conv_state
     if resolved_ple_conv is None:
         resolved_ple_conv = _extract_optional_single_tensor(
@@ -398,6 +558,10 @@ def snapshot_from_hf_cache(
         resolved_ple_conv = _extract_optional_single_tensor(
             _attr_or_item(hf_cache, "ple_conv_states"), "ple_conv_states"
         )
+    if resolved_ple_conv is None:
+        ple_slots = [v for (_li, si), v in sorted(layer_extra_conv.items()) if si == 1]
+        if len(ple_slots) == 1:
+            resolved_ple_conv = ple_slots[0]
 
     # QSA indexer keys: explicit arg overrides cache attribute and per-layer fields.
     resolved_idx_keys: dict[int, torch.Tensor]
@@ -435,6 +599,10 @@ def snapshot_from_hf_cache(
         if trailing_input_ids is None
         else _slice_trailing_ids(trailing_input_ids, ctx_len, "trailing_input_ids")
     )
+    if prefix_ids is None:
+        ngram_slots = [v for (_li, si), v in sorted(layer_extra_conv.items()) if si == 2]
+        if len(ngram_slots) == 1:
+            prefix_ids = ngram_slots[0]
 
     return BoundarySnapshot(
         recurrent_states=rec,
@@ -446,6 +614,10 @@ def snapshot_from_hf_cache(
         ple_ngram_prefix_ids=prefix_ids,
         past_len=resolved_past_len,
         indexer_compress_ratio=ratio,
+        extra_conv_states=layer_extra_conv,
+        extra_recurrent_states=layer_extra_rec,
+        indexer_position_ids=layer_idx_pos,
+        compression_tails=layer_comp_tails,
     )
 
 
@@ -459,12 +631,26 @@ class _SnapshotLayerView:
         self.is_sliding = False
 
     @property
-    def recurrent_states(self) -> list[torch.Tensor | None]:
-        return [self._parent.get_recurrent_state(self.layer_idx)]
+    def is_recording_past(self) -> bool:
+        return False
 
     @property
-    def conv_states(self) -> list[torch.Tensor | None]:
-        return [self._parent.get_conv_state(self.layer_idx)]
+    def recurrent_states(self) -> dict[int, torch.Tensor | None]:
+        out: dict[int, torch.Tensor | None] = {
+            0: self._parent.get_recurrent_state(self.layer_idx, 0)
+        }
+        for li, si in self._parent.snapshot.extra_recurrent_states:
+            if li == self.layer_idx:
+                out[si] = self._parent.get_recurrent_state(self.layer_idx, si)
+        return out
+
+    @property
+    def conv_states(self) -> dict[int, torch.Tensor | None]:
+        out: dict[int, torch.Tensor | None] = {0: self._parent.get_conv_state(self.layer_idx, 0)}
+        for li, si in self._parent.snapshot.extra_conv_states:
+            if li == self.layer_idx:
+                out[si] = self._parent.get_conv_state(self.layer_idx, si)
+        return out
 
     @property
     def keys(self) -> torch.Tensor | None:
@@ -477,12 +663,48 @@ class _SnapshotLayerView:
         return None if t is None else t.detach().clone()
 
     @property
+    def indexer_keys(self) -> torch.Tensor | None:
+        t = self._parent.snapshot.indexer_key_cache.get(self.layer_idx)
+        return None if t is None else t.detach().clone()
+
+    @property
+    def compressed_states(self) -> dict[str, torch.Tensor]:
+        t = self._parent.snapshot.indexer_key_cache.get(self.layer_idx)
+        return {} if t is None else {"indexer": t.detach().clone()}
+
+    @property
+    def compression_tails(self) -> dict[str, torch.Tensor]:
+        t = self._parent.snapshot.compression_tails.get(self.layer_idx)
+        return {} if t is None else {"indexer": t.detach().clone()}
+
+    @property
+    def indexer_position_ids(self) -> torch.Tensor | None:
+        t = self._parent.snapshot.indexer_position_ids.get(self.layer_idx)
+        return None if t is None else t.detach().clone()
+
+    @indexer_position_ids.setter
+    def indexer_position_ids(self, value: torch.Tensor | None) -> None:
+        torch = _torch()
+        if value is not None and not torch.is_grad_enabled():
+            self._parent._recorded_indexer_position_ids[self.layer_idx] = (
+                _require_tensor(value, "indexer_position_ids").detach().clone()
+            )
+
+    @property
     def has_previous_state(self) -> dict[int, bool]:
-        has = (
-            self.layer_idx in self._parent.snapshot.recurrent_states
-            or self.layer_idx in self._parent.snapshot.conv_states
-        )
-        return {0: has}
+        slots: dict[int, bool] = {
+            0: (
+                self.layer_idx in self._parent.snapshot.recurrent_states
+                or self.layer_idx in self._parent.snapshot.conv_states
+            )
+        }
+        for li, si in self._parent.snapshot.extra_conv_states:
+            if li == self.layer_idx:
+                slots[si] = True
+        for li, si in self._parent.snapshot.extra_recurrent_states:
+            if li == self.layer_idx:
+                slots[si] = True
+        return slots
 
     def get_seq_length(self) -> int:
         return self._parent.get_seq_length(self.layer_idx)
@@ -490,13 +712,49 @@ class _SnapshotLayerView:
     def get_mask_sizes(self, cache_position: torch.Tensor) -> tuple[int, int]:
         return self._parent.get_mask_sizes(cache_position, self.layer_idx)
 
+    def get_conv_state(self, state_idx: int = 0) -> torch.Tensor | None:
+        return self._parent.get_conv_state(self.layer_idx, state_idx=state_idx)
+
+    def get_recurrent_state(self, state_idx: int = 0) -> torch.Tensor | None:
+        return self._parent.get_recurrent_state(self.layer_idx, state_idx=state_idx)
+
     def update(
         self,
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         cache_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._parent.update(key_states, value_states, self.layer_idx, cache_kwargs)
+        return self._parent.update(key_states, value_states, self.layer_idx, cache_kwargs, **kwargs)
+
+    def update_indexer(self, indexer_key_states: torch.Tensor) -> torch.Tensor:
+        return self._parent.update_indexer(indexer_key_states, self.layer_idx)
+
+    def update_conv_state(
+        self,
+        conv_states: torch.Tensor,
+        state_idx: int = 0,
+        *,
+        conv_kernel_size: int | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        return self._parent.update_conv_state(
+            conv_states,
+            self.layer_idx,
+            state_idx=state_idx,
+            conv_kernel_size=conv_kernel_size,
+            **kwargs,
+        )
+
+    def update_recurrent_state(
+        self,
+        recurrent_states: torch.Tensor,
+        state_idx: int = 0,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        return self._parent.update_recurrent_state(
+            recurrent_states, self.layer_idx, state_idx=state_idx, **kwargs
+        )
 
 
 class _SnapshotLayersSeq:
@@ -533,44 +791,54 @@ class SnapshotHybridCache:
         *,
         chunk_len: int,
         enforce_qsa_alignment: bool = True,
+        allow_unaligned_final_chunk: bool = False,
     ) -> None:
         if not isinstance(snapshot, BoundarySnapshot):
             raise ValueError(f"snapshot must be a BoundarySnapshot, got {type(snapshot).__name__}")
         cl = _require_int_ge(chunk_len, 1, "chunk_len")
         ratio = snapshot.indexer_compress_ratio
         if enforce_qsa_alignment and (snapshot.indexer_key_cache or ratio > 1):
-            if cl % ratio != 0:
-                raise ValueError(
-                    f"chunk_len={cl} must be divisible by indexer_compress_ratio={ratio} "
-                    "for QSA boundary alignment"
-                )
             if snapshot.past_len % ratio != 0:
                 raise ValueError(
                     f"snapshot.past_len={snapshot.past_len} must be divisible by "
                     f"indexer_compress_ratio={ratio} for QSA boundary alignment"
                 )
+            if not allow_unaligned_final_chunk and cl % ratio != 0:
+                raise ValueError(
+                    f"chunk_len={cl} must be divisible by indexer_compress_ratio={ratio} "
+                    "for QSA boundary alignment"
+                )
 
         self.snapshot = snapshot
         self.chunk_len = cl
         self.enforce_qsa_alignment = bool(enforce_qsa_alignment)
+        self.allow_unaligned_final_chunk = bool(allow_unaligned_final_chunk)
         self._initial_fingerprint = snapshot.fingerprint()
 
         # Detached staging buffers recorded after forward; never read during forward/recompute.
         self._last_kv_out: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._last_indexer_out: dict[int, torch.Tensor] = {}
         self._recorded_recurrent_states: dict[int, torch.Tensor] = {}
+        self._recorded_extra_recurrent_states: dict[tuple[int, int], torch.Tensor] = {}
         self._recorded_conv_states: dict[int, torch.Tensor] = {}
+        self._recorded_extra_conv_states: dict[tuple[int, int], torch.Tensor] = {}
         self._recorded_ple_conv_state: torch.Tensor | None = None
         self._recorded_key_cache: dict[int, torch.Tensor] = {}
         self._recorded_value_cache: dict[int, torch.Tensor] = {}
         self._recorded_indexer_key_cache: dict[int, torch.Tensor] = {}
+        self._recorded_indexer_position_ids: dict[int, torch.Tensor] = {}
+        self._recorded_compression_tails: dict[int, torch.Tensor] = {}
         self._recorded_ple_ngram_prefix_ids: torch.Tensor | None = None
         self._recorded_past_len: int | None = None
         all_layer_ids = (
             set(snapshot.recurrent_states)
             | set(snapshot.conv_states)
+            | {li for li, _si in snapshot.extra_conv_states}
+            | {li for li, _si in snapshot.extra_recurrent_states}
             | set(snapshot.key_cache)
             | set(snapshot.indexer_key_cache)
+            | set(snapshot.indexer_position_ids)
+            | set(snapshot.compression_tails)
         )
         n_layers = (max(all_layer_ids) + 1) if all_layer_ids else 0
         self.layers = _SnapshotLayersSeq(self, n_layers)
@@ -578,15 +846,65 @@ class SnapshotHybridCache:
     def __len__(self) -> int:
         return len(self.layers)
 
+    @property
+    def key_cache(self) -> dict[int, torch.Tensor]:
+        return {k: v.detach().clone() for k, v in self.snapshot.key_cache.items()}
+
+    @property
+    def value_cache(self) -> dict[int, torch.Tensor]:
+        return {k: v.detach().clone() for k, v in self.snapshot.value_cache.items()}
+
+    @property
+    def conv_states(self) -> dict[int, torch.Tensor]:
+        return {k: v.detach().clone() for k, v in self.snapshot.conv_states.items()}
+
+    @property
+    def recurrent_states(self) -> dict[int, torch.Tensor]:
+        return {k: v.detach().clone() for k, v in self.snapshot.recurrent_states.items()}
+
+    def is_recording_past(self, layer_idx: int | None = None) -> bool:
+        """Transformers 5.x LinearAttention compatibility hook (always False for snapshot cache)."""
+        if layer_idx is not None:
+            _require_int_ge(layer_idx, 0, "layer_idx")
+        return False
+
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        """Transformers 5.26+ LinearAttention compatibility hook (0 intermediate states kept)."""
+        if layer_idx is not None:
+            _require_int_ge(layer_idx, 0, "layer_idx")
+        return 0
+
+    def increase_count(self, layer_idx: int, count: int = 1, **kwargs: Any) -> None:
+        """Transformers 5.26+ LinearAttention compatibility no-op (immutable snapshot)."""
+        _ = (count, kwargs)
+        _require_int_ge(layer_idx, 0, "layer_idx")
+
     def has_previous_state(
         self, layer_idx: int | None = None, state_idx: int | None = None
     ) -> bool:
         """Transformers 5.x LinearAttention cache compatibility check."""
-        _ = state_idx
         if layer_idx is None:
-            return bool(self.snapshot.recurrent_states or self.snapshot.conv_states)
+            return bool(
+                self.snapshot.recurrent_states
+                or self.snapshot.conv_states
+                or self.snapshot.extra_conv_states
+                or self.snapshot.extra_recurrent_states
+            )
         idx = _require_int_ge(layer_idx, 0, "layer_idx")
-        return idx in self.snapshot.recurrent_states or idx in self.snapshot.conv_states
+        if state_idx is not None:
+            si = _require_int_ge(state_idx, 0, "state_idx")
+            if si == 0:
+                return idx in self.snapshot.recurrent_states or idx in self.snapshot.conv_states
+            return (idx, si) in self.snapshot.extra_conv_states or (
+                idx,
+                si,
+            ) in self.snapshot.extra_recurrent_states
+        return (
+            idx in self.snapshot.recurrent_states
+            or idx in self.snapshot.conv_states
+            or any(li == idx for li, _ in self.snapshot.extra_conv_states)
+            or any(li == idx for li, _ in self.snapshot.extra_recurrent_states)
+        )
 
     def get_query_offset(self, layer_idx: int | None = None) -> int:
         """Transformers 5.x ``create_causal_mask`` helper returning immutable prefix offset."""
@@ -617,16 +935,25 @@ class SnapshotHybridCache:
         conv_kernel_size: int | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """Functionally prepend immutable prefix conv tail without mutating ``self.snapshot``."""
-        _ = (state_idx, kwargs)
+        """Functionally prepend immutable prefix conv tail (matching HF 5.x full state width)."""
+        _ = kwargs
+        torch = _torch()
         idx = _require_int_ge(layer_idx, 0, "layer_idx")
+        si = _require_int_ge(state_idx, 0, "state_idx")
         x_in = _require_tensor(conv_states, "conv_states")
-        prev = self.snapshot.conv_states.get(idx)
+        prev = self.get_conv_state(idx, state_idx=si)
         if prev is None:
+            if not torch.is_grad_enabled():
+                tail_k = int(conv_kernel_size) if conv_kernel_size is not None else x_in.shape[-1]
+                tail = x_in[..., -tail_k:].detach().clone() if tail_k > 0 else x_in.detach().clone()
+                if si == 0:
+                    self._recorded_conv_states[idx] = tail
+                else:
+                    self._recorded_extra_conv_states[(idx, si)] = tail
             return x_in
         prefix = prev.detach().to(device=x_in.device, dtype=x_in.dtype)
         if conv_kernel_size is not None:
-            keep = max(int(conv_kernel_size) - 1, 0)
+            keep = max(int(conv_kernel_size), 0)
             if keep == 0:
                 return x_in
             if prefix.shape[-1] > keep:
@@ -634,7 +961,13 @@ class SnapshotHybridCache:
         out = torch.cat([prefix, x_in], dim=-1)
         if not torch.is_grad_enabled():
             tail_k = int(conv_kernel_size) if conv_kernel_size is not None else prefix.shape[-1]
-            self._recorded_conv_states[idx] = out[..., -tail_k:].detach().clone()
+            tail = out[..., -tail_k:].detach().clone()
+            if si == 0:
+                self._recorded_conv_states[idx] = tail
+            else:
+                self._recorded_extra_conv_states[(idx, si)] = tail
+                if si == 1:
+                    self._recorded_ple_conv_state = tail
         return out
 
     def update_recurrent_state(
@@ -645,11 +978,17 @@ class SnapshotHybridCache:
         **kwargs: Any,
     ) -> torch.Tensor:
         """Record detached end-of-chunk recurrent state without mutating ``self.snapshot``."""
-        _ = (state_idx, kwargs)
+        _ = kwargs
+        torch = _torch()
         idx = _require_int_ge(layer_idx, 0, "layer_idx")
+        si = _require_int_ge(state_idx, 0, "state_idx")
         r_in = _require_tensor(recurrent_states, "recurrent_states")
         if not torch.is_grad_enabled():
-            self._recorded_recurrent_states[idx] = r_in.detach().float().clone()
+            rec_f32 = r_in.detach().float().clone()
+            if si == 0:
+                self._recorded_recurrent_states[idx] = rec_f32
+            else:
+                self._recorded_extra_recurrent_states[(idx, si)] = rec_f32
         return r_in
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
@@ -666,6 +1005,7 @@ class SnapshotHybridCache:
         self, seq_len: int | None = None, device: torch.device | str | None = None
     ) -> torch.Tensor:
         """Return exact RoPE ``cache_position`` tensor ``[past_len, past_len + L)``."""
+        torch = _torch()
         length = self.chunk_len if seq_len is None else _require_int_ge(seq_len, 1, "seq_len")
         return torch.arange(
             self.snapshot.past_len,
@@ -680,9 +1020,11 @@ class SnapshotHybridCache:
         value_states: torch.Tensor,
         layer_idx: int,
         cache_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Functionally concatenate prefix KV with current chunk KV without mutating snapshot."""
-        _ = cache_kwargs
+        _ = (cache_kwargs, kwargs)
+        torch = _torch()
         idx = _require_int_ge(layer_idx, 0, "layer_idx")
         k_in = _require_tensor(key_states, "key_states")
         v_in = _require_tensor(value_states, "value_states")
@@ -703,11 +1045,19 @@ class SnapshotHybridCache:
         return full_k, full_v
 
     def get_recurrent_state(
-        self, layer_idx: int, device: torch.device | str | None = None
+        self,
+        layer_idx: int,
+        state_idx: int = 0,
+        device: torch.device | str | None = None,
     ) -> torch.Tensor | None:
-        """Return a fresh detached FP32 clone of ``snapshot.recurrent_states[layer_idx]``."""
+        """Return a fresh detached FP32 clone of ``snapshot`` recurrent state for ``(layer_idx, state_idx)``."""
+        torch = _torch()
         idx = _require_int_ge(layer_idx, 0, "layer_idx")
-        state = self.snapshot.recurrent_states.get(idx)
+        si = _require_int_ge(state_idx, 0, "state_idx")
+        if si == 0:
+            state = self.snapshot.recurrent_states.get(idx)
+        else:
+            state = self.snapshot.extra_recurrent_states.get((idx, si))
         if state is None:
             return None
         out = state.detach().to(dtype=torch.float32)
@@ -716,11 +1066,22 @@ class SnapshotHybridCache:
         return out.clone()
 
     def get_conv_state(
-        self, layer_idx: int, device: torch.device | str | None = None
+        self,
+        layer_idx: int,
+        state_idx: int = 0,
+        device: torch.device | str | None = None,
     ) -> torch.Tensor | None:
-        """Return a fresh detached clone of ``snapshot.conv_states[layer_idx]``."""
+        """Return a fresh detached clone of ``snapshot`` conv state for ``(layer_idx, state_idx)``."""
         idx = _require_int_ge(layer_idx, 0, "layer_idx")
-        state = self.snapshot.conv_states.get(idx)
+        si = _require_int_ge(state_idx, 0, "state_idx")
+        if si == 0:
+            state = self.snapshot.conv_states.get(idx)
+        else:
+            state = self.snapshot.extra_conv_states.get((idx, si))
+            if state is None and si == 1:
+                state = self.snapshot.ple_conv_state
+            elif state is None and si == 2:
+                state = self.snapshot.ple_ngram_prefix_ids
         if state is None:
             return None
         out = state.detach()
@@ -740,6 +1101,7 @@ class SnapshotHybridCache:
 
     def update_indexer_keys(self, new_indexer_keys: torch.Tensor, layer_idx: int) -> torch.Tensor:
         """Functionally concatenate QSA prefix indexer keys with ``new_indexer_keys``."""
+        torch = _torch()
         idx = _require_int_ge(layer_idx, 0, "layer_idx")
         new_k = _require_tensor(new_indexer_keys, "new_indexer_keys")
         if idx in self.snapshot.indexer_key_cache:
@@ -755,8 +1117,58 @@ class SnapshotHybridCache:
             self._last_indexer_out[idx] = full_k.detach().clone()
         return full_k
 
+    def update_indexer(self, indexer_key_states: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        """Transformers 5.x ``DynamicIndexedLayer`` alias for ``update_indexer_keys``."""
+        return self.update_indexer_keys(indexer_key_states, layer_idx)
+
+    def get_compression_tail(self, layer_idx: int, name: str = "indexer") -> torch.Tensor | None:
+        """Transformers 5.26+ ``DynamicCompressedLayer`` read-only tail accessor."""
+        _ = name
+        idx = _require_int_ge(layer_idx, 0, "layer_idx")
+        tail = self.snapshot.compression_tails.get(idx)
+        return None if tail is None else tail.detach().clone()
+
+    def update_compressed_states(
+        self,
+        states: torch.Tensor,
+        layer_idx: int,
+        attention_mask: torch.Tensor,
+        query_length: int,
+        group_size: int = 1,
+        name: str = "indexer",
+        tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Non-mutating Transformers 5.26+ ``DynamicCompressedLayer`` compressed-state update."""
+        _ = (name, groups)
+        torch = _torch()
+        idx = _require_int_ge(layer_idx, 0, "layer_idx")
+        s_in = _require_tensor(states, "states")
+        if tail is not None and not torch.is_grad_enabled():
+            self._recorded_compression_tails[idx] = _require_tensor(tail, "tail").detach().clone()
+
+        prev = self.snapshot.indexer_key_cache.get(idx)
+        if prev is None:
+            out = s_in.contiguous()
+        else:
+            gs = _require_int_ge(group_size, 1, "group_size")
+            ql = _require_int_ge(query_length, 1, "query_length")
+            capacity = (int(attention_mask.shape[1]) + gs - 2) // gs
+            base = prev.detach().to(device=s_in.device, dtype=s_in.dtype)
+            if capacity > int(base.shape[1]):
+                base = torch.nn.functional.pad(base, (0, 0, 0, capacity - int(base.shape[1])))
+            past_groups = attention_mask[:, -(ql + 1) : -ql].to(device=s_in.device) // gs
+            batch_indices = torch.arange(s_in.shape[0], device=s_in.device)[:, None]
+            group_indices = past_groups + torch.arange(s_in.shape[1], device=s_in.device)
+            out = base.clone()
+            out[batch_indices, group_indices] = s_in
+        if not torch.is_grad_enabled():
+            self._last_indexer_out[idx] = out.detach().clone()
+        return out
+
     def get_ple_ngram_prefix_ids(self, batch_size: int | None = None) -> torch.Tensor | None:
         """Return cloned CPU ``int64`` trailing PLE prefix IDs (broadcasting batch=1 if needed)."""
+        torch = _torch()
         ids = self.snapshot.ple_ngram_prefix_ids
         if ids is None:
             return None
@@ -849,8 +1261,14 @@ class SnapshotHybridCache:
         rec = dict(self.snapshot.recurrent_states)
         rec.update(self._recorded_recurrent_states)
 
+        extra_rec = dict(self.snapshot.extra_recurrent_states)
+        extra_rec.update(self._recorded_extra_recurrent_states)
+
         conv = dict(self.snapshot.conv_states)
         conv.update(self._recorded_conv_states)
+
+        extra_conv = dict(self.snapshot.extra_conv_states)
+        extra_conv.update(self._recorded_extra_conv_states)
 
         ple_conv = (
             self._recorded_ple_conv_state
@@ -870,6 +1288,12 @@ class SnapshotHybridCache:
         idx_keys.update(self._last_indexer_out)
         idx_keys.update(self._recorded_indexer_key_cache)
 
+        idx_pos = dict(self.snapshot.indexer_position_ids)
+        idx_pos.update(self._recorded_indexer_position_ids)
+
+        comp_tails = dict(self.snapshot.compression_tails)
+        comp_tails.update(self._recorded_compression_tails)
+
         if trailing_input_ids is not None:
             ctx_len = self._infer_ple_context_len(trailing_input_ids, ple_context_len)
             prefix_ids = _slice_trailing_ids(trailing_input_ids, ctx_len, "trailing_input_ids")
@@ -888,6 +1312,10 @@ class SnapshotHybridCache:
             ple_ngram_prefix_ids=prefix_ids,
             past_len=past_len,
             indexer_compress_ratio=self.snapshot.indexer_compress_ratio,
+            extra_conv_states=extra_conv,
+            extra_recurrent_states=extra_rec,
+            indexer_position_ids=idx_pos,
+            compression_tails=comp_tails,
         )
 
     def verify_snapshot_unchanged(self) -> bool:
@@ -909,37 +1337,94 @@ class SnapshotHybridCache:
 def allow_snapshot_cache_with_checkpointing(model: nn.Module):
     """Preserve immutable ``SnapshotHybridCache`` across HF ``GradientCheckpointingLayer``.
 
-    Hugging Face Transformers' ``GradientCheckpointingLayer.__call__`` strips
-    ``past_key_values`` during training whenever ``gradient_checkpointing`` is enabled
-    because mutable caches corrupt recompute.  ``SnapshotHybridCache`` is strictly
-    immutable, so this context manager invokes ``_gradient_checkpointing_func`` directly
-    while keeping ``SnapshotHybridCache`` intact (and leaves all mutable caches untouched).
+    Supports BOTH:
+    - Transformers 5.x ``GradientCheckpointingLayer`` (which wraps ``cls.forward`` in
+      ``__init_subclass__`` and checks ``_can_checkpoint_with_cache`` before stripping
+      ``cache=None``), and
+    - Transformers 4.x / custom checkpointed layers defining ``__call__`` on a subclass
+      of ``nn.Module`` that strips ``past_key_values`` / ``cache``.
+
+    Mutable caches are still stripped as usual; only ``SnapshotHybridCache`` is preserved,
+    and all patched attributes/methods are restored unconditionally in ``finally:``.
     """
-    patched: list[tuple[type, Any]] = []
-    seen_classes: set[type] = set()
+    nn = _nn()
+    patched_call: list[tuple[type, Any]] = []
+    patched_fwd: list[tuple[type, Any]] = []
+    seen_call_classes: set[type] = set()
+    seen_fwd_classes: set[type] = set()
+
     for mod in model.modules():
         if not getattr(mod, "gradient_checkpointing", False):
             continue
         if not hasattr(mod, "_gradient_checkpointing_func"):
             continue
         cls = type(mod)
+
+        # Path 1: Transformers 5.x GradientCheckpointingLayer wraps cls.forward and checks
+        # `_can_checkpoint_with_cache` (where `type(self).forward is forward_with_checkpointing`).
+        if hasattr(cls, "_can_checkpoint_with_cache") and cls not in seen_fwd_classes:
+            seen_fwd_classes.add(cls)
+            orig_fwd = cls.forward
+
+            @functools.wraps(orig_fwd)
+            def _make_fwd_wrapper(orig_fn, target_cls):
+                @functools.wraps(orig_fn)
+                def _wrapped_fwd(self_mod, *args, **kwargs):
+                    cache_obj = kwargs.get("cache")
+                    if cache_obj is None:
+                        cache_obj = kwargs.get("past_key_values")
+                    if (
+                        getattr(self_mod, "gradient_checkpointing", False)
+                        and self_mod.training
+                        and isinstance(cache_obj, SnapshotHybridCache)
+                    ):
+                        # `forward_with_checkpointing` checks `type(self).forward is orig_fn`,
+                        # so temporarily restore `target_cls.forward = orig_fn` and set
+                        # `_can_checkpoint_with_cache = True` for the SnapshotHybridCache call.
+                        had_inst_attr = "_can_checkpoint_with_cache" in self_mod.__dict__
+                        prev_inst_val = self_mod.__dict__.get("_can_checkpoint_with_cache")
+                        self_mod._can_checkpoint_with_cache = True
+                        target_cls.forward = orig_fn
+                        try:
+                            return orig_fn(self_mod, *args, **kwargs)
+                        finally:
+                            target_cls.forward = _wrapped_fwd
+                            if had_inst_attr:
+                                self_mod._can_checkpoint_with_cache = prev_inst_val
+                            else:
+                                self_mod.__dict__.pop("_can_checkpoint_with_cache", None)
+                    target_cls.forward = orig_fn
+                    try:
+                        return orig_fn(self_mod, *args, **kwargs)
+                    finally:
+                        target_cls.forward = _wrapped_fwd
+
+                return _wrapped_fwd
+
+            cls.forward = _make_fwd_wrapper(orig_fwd, cls)
+            patched_fwd.append((cls, orig_fwd))
+            continue
+
+        # Path 2: Legacy / custom layers overriding __call__ on a subclass of nn.Module.
         target_cls = None
         for base in cls.__mro__:
             if "__call__" in base.__dict__ and base is not nn.Module:
                 target_cls = base
                 break
-        if target_cls is None or target_cls in seen_classes:
+        if target_cls is None or target_cls in seen_call_classes:
             continue
-        seen_classes.add(target_cls)
+        seen_call_classes.add(target_cls)
         orig_call = target_cls.__call__
 
-        def _make_wrapper(orig_fn):
+        def _make_call_wrapper(orig_fn):
             def _wrapped_call(self_mod, *args, **kwargs):
-                pkv = kwargs.get("past_key_values")
+                cache_obj = kwargs.get("cache")
+                if cache_obj is None:
+                    cache_obj = kwargs.get("past_key_values")
                 if (
                     getattr(self_mod, "gradient_checkpointing", False)
                     and self_mod.training
-                    and isinstance(pkv, SnapshotHybridCache)
+                    and isinstance(cache_obj, SnapshotHybridCache)
                 ):
                     ckpt_fn = self_mod._gradient_checkpointing_func
                     return ckpt_fn(functools.partial(nn.Module.__call__, self_mod, **kwargs), *args)
@@ -947,12 +1432,15 @@ def allow_snapshot_cache_with_checkpointing(model: nn.Module):
 
             return _wrapped_call
 
-        target_cls.__call__ = _make_wrapper(orig_call)
-        patched.append((target_cls, orig_call))
+        target_cls.__call__ = _make_call_wrapper(orig_call)
+        patched_call.append((target_cls, orig_call))
+
     try:
         yield
     finally:
-        for target_cls, orig_call in patched:
+        for target_cls, orig_fwd in patched_fwd:
+            target_cls.forward = orig_fwd
+        for target_cls, orig_call in patched_call:
             target_cls.__call__ = orig_call
 
 
@@ -970,6 +1458,7 @@ def extract_ple_history(
     - ``0 < chunk_start < context_len``: left-pads only the missing ``ctx - start`` positions
       with ``eos_token_id`` followed by ``input_ids[:, :start]``.
     """
+    torch = _torch()
     ids = _normalize_token_ids(input_ids, "input_ids")
     start = _require_int_ge(chunk_start, 0, "chunk_start")
     ctx = _require_int_ge(context_len, 0, "context_len")
@@ -1023,8 +1512,8 @@ def plan_tbptt_chunks(
     ratio = _require_int_ge(indexer_compress_ratio, 1, "indexer_compress_ratio")
     if isinstance(device_vram_gb, bool) or not isinstance(device_vram_gb, (int, float)):
         raise ValueError(f"device_vram_gb must be numeric, got {type(device_vram_gb).__name__}")
-    if device_vram_gb <= 0:
-        raise ValueError(f"device_vram_gb must be > 0, got {device_vram_gb}")
+    if not math.isfinite(float(device_vram_gb)) or float(device_vram_gb) <= 0.0:
+        raise ValueError(f"device_vram_gb must be finite and > 0, got {device_vram_gb}")
     if prefix >= total:
         raise ValueError(f"prefix_no_grad_len={prefix} must be strictly less than seq_len={total}")
     if device_vram_gb <= 24.5 and cl > max_cl:

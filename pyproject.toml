@@ -39,15 +39,27 @@ dependencies = [
 gpu = [
     "torch>=2.4",
     "safetensors>=0.4",
-    "transformers>=4.48",
+    "transformers>=5.26.0; python_version >= '3.11'",
+    "transformers>=4.48,<5; python_version < '3.11'",
     "tiktoken>=0.7",
     "huggingface_hub>=0.25",
+    "datasets>=2.18",
+]
+calib = [
+    "datasets>=2.18",
+    "transformers>=5.26.0; python_version >= '3.11'",
+    "transformers>=4.48,<5; python_version < '3.11'",
+    "torch>=2.4",
+    "safetensors>=0.4",
+    "tiktoken>=0.7",
 ]
 dev = [
     "pytest>=8.0",
     "ruff>=0.8",
     "torch>=2.4",
     "safetensors>=0.4",
+    "transformers>=5.26.0; python_version >= '3.11'",
+    "transformers>=4.48,<5; python_version < '3.11'",
 ]
 
 [project.scripts]

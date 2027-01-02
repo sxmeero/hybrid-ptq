@@ -151,18 +151,52 @@ def _has_attention_layers(cache: Any, model: Any = None) -> bool:
 def _available_host_ram_gib(meminfo_path: str | Path = "/proc/meminfo") -> float | None:
     try:
         text = Path(meminfo_path).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split(":", 1)[1].strip().split()
+                if not parts:
+                    return None
+                try:
+                    kb = float(parts[0])
+                except ValueError:
+                    return None
+                return kb / (1024.0 * 1024.0) if math.isfinite(kb) else None
     except OSError:
+        pass
+    # Only fall back to OS APIs when querying the default system path (keeps unit tests mocking meminfo_path deterministic).
+    if str(meminfo_path) != "/proc/meminfo":
         return None
-    for line in text.splitlines():
-        if line.startswith("MemAvailable:"):
-            parts = line.split(":", 1)[1].strip().split()
-            if not parts:
-                return None
-            try:
-                kb = float(parts[0])
-            except ValueError:
-                return None
-            return kb / (1024.0 * 1024.0) if math.isfinite(kb) else None
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return float(stat.ullAvailPhys) / float(1024**3)
+        except (AttributeError, OSError, ValueError):
+            return None
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            avail_pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+            if page_size > 0 and avail_pages > 0:
+                return float(page_size * avail_pages) / float(1024**3)
+        except (OSError, ValueError, TypeError):
+            pass
     return None
 
 
@@ -748,14 +782,15 @@ def run_qa_suite(
             details["skipped"]["disk_vs_ram_parity"] = "no_ple_sidecar_detected"
         else:
             host_ram_gib = _available_host_ram_gib()
-            if (
-                not ngram_ram
-                and host_ram_gib is not None
-                and host_ram_gib < _MIN_RAM_PARITY_HOST_GIB
-            ):
-                details["skipped"]["disk_vs_ram_parity"] = (
-                    f"insufficient_host_ram ({host_ram_gib:.1f} GiB < {_MIN_RAM_PARITY_HOST_GIB:.1f} GiB)"
-                )
+            if not ngram_ram and (host_ram_gib is None or host_ram_gib < _MIN_RAM_PARITY_HOST_GIB):
+                if host_ram_gib is None:
+                    details["skipped"]["disk_vs_ram_parity"] = (
+                        "unknown_host_ram (pass --ngram-ram to force 20.8 GB PLE RAM parity)"
+                    )
+                else:
+                    details["skipped"]["disk_vs_ram_parity"] = (
+                        f"insufficient_host_ram ({host_ram_gib:.1f} GiB < {_MIN_RAM_PARITY_HOST_GIB:.1f} GiB)"
+                    )
             else:
                 ram_cfg = ram_model = ram_cache = None
                 disk_cfg = disk_model = disk_cache = None

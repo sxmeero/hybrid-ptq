@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -60,6 +62,36 @@ class TestPublicHygiene(unittest.TestCase):
                 if m:
                     offenders.append((str(p.relative_to(REPO_ROOT)), label, m.group(0)))
         self.assertEqual(offenders, [], f"forbidden patterns found: {offenders[:10]}")
+
+    def test_recent_git_commits_avoid_personal_email(self):
+        git_exe = shutil.which("git")
+        if not git_exe or not (REPO_ROOT / ".git").exists():
+            self.skipTest("git metadata unavailable")
+        # Scan commits after historical baseline 7abb9c28 (or last 20 commits if shallow).
+        rev_range = "7abb9c28..HEAD"
+        proc = subprocess.run(  # noqa: S603
+            [git_exe, "-C", str(REPO_ROOT), "log", rev_range, "--format=%H %ae %ce"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            proc = subprocess.run(  # noqa: S603
+                [git_exe, "-C", str(REPO_ROOT), "log", "-n", "10", "--format=%H %ae %ce"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                self.skipTest("git log unavailable")
+        bad: list[str] = []
+        gmail_re = re.compile(r"[A-Za-z0-9._%+-]+@gmail\.com", re.IGNORECASE)
+        for line in proc.stdout.splitlines():
+            if gmail_re.search(line):
+                bad.append(line.strip())
+        self.assertEqual(bad, [], f"personal email found in recent git commit metadata: {bad}")
 
 
 if __name__ == "__main__":

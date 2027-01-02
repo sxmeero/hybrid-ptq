@@ -21,12 +21,11 @@ import math
 import os
 import random
 import re
-import shutil
 import tempfile
 import time
 from pathlib import Path
 
-from .atomic_io import atomic_save_file, atomic_write_text
+from .atomic_io import atomic_save_file, atomic_write_text, safe_rmtree
 
 REPO_ID = "StillDeadcode/qwen3.8-27b-quant-challenge"
 PREFIX = "hessians/calib"
@@ -181,7 +180,7 @@ class StreamingHessianLoader:
     def close(self) -> None:
         self.cache.clear()
         if self._owned_tmp_dir and os.path.isdir(self._owned_tmp_dir):
-            shutil.rmtree(self._owned_tmp_dir, ignore_errors=True)
+            safe_rmtree(self._owned_tmp_dir, ignore_errors=True)
 
     def clear_layer(self) -> None:
         self.cache.clear()
@@ -202,7 +201,7 @@ class StreamingHessianLoader:
                             pass
         cache_root = os.path.join(self._owned_tmp_dir, ".cache")
         if os.path.isdir(cache_root):
-            shutil.rmtree(cache_root, ignore_errors=True)
+            safe_rmtree(cache_root, ignore_errors=True)
 
     def _download(self, filename: str) -> str:
         from huggingface_hub import hf_hub_download
@@ -553,7 +552,7 @@ def run_role_swap_probe(args) -> dict:
                 f"({100 * delta / max(base['mean'], 1e-12):+.2f}%) {rec['sec']}s"
             )
     finally:
-        shutil.rmtree(probe_debug_dir, ignore_errors=True)
+        safe_rmtree(probe_debug_dir, ignore_errors=True)
         del lm_head, model, cache, config, exl3_cfg
         gc.collect()
         torch.cuda.empty_cache()
