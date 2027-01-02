@@ -15,7 +15,9 @@ Key pieces reused from the proven Phase 3 pipeline:
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -24,7 +26,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .atomic_io import atomic_write_text
+from .atomic_io import atomic_save_file, atomic_write_text
 
 REPO_ID = "StillDeadcode/qwen3.8-27b-quant-challenge"
 PREFIX = "hessians/calib"
@@ -723,3 +725,135 @@ def apply_fit_to_prior(prior: dict, fit: dict, results: dict) -> dict:
     )
     new["probe"] = probe
     return new
+
+
+# ---------------------------------------------------------------------------------------------
+# Multi-length calibration packer (2K baseline + >= 25% appended 4K rows)
+# ---------------------------------------------------------------------------------------------
+
+
+def _validate_and_pad_rows(
+    docs: list[list[int]], width: int, pad_token_id: int, label: str
+) -> list[list[int]]:
+    rows: list[list[int]] = []
+    for idx, doc in enumerate(docs):
+        if not isinstance(doc, (list, tuple)) or len(doc) == 0:
+            raise ValueError(f"{label}[{idx}] must be a non-empty list of token IDs")
+        if len(doc) > width:
+            raise ValueError(
+                f"{label}[{idx}] length {len(doc)} exceeds target width {width}; "
+                "refusing silent truncation"
+            )
+        row: list[int] = []
+        for tok in doc:
+            if isinstance(tok, bool) or not isinstance(tok, int) or tok < 0:
+                raise ValueError(f"{label}[{idx}] contains invalid token id {tok!r}")
+            row.append(tok)
+        if len(row) < width:
+            row.extend([pad_token_id] * (width - len(row)))
+        rows.append(row)
+    return rows
+
+
+def build_multilength_cal_data(
+    docs_2k: list[list[int]],
+    docs_4k: list[list[int]],
+    out_path: str | Path,
+    min_2k_rows: int = 64,
+    min_4k_fraction: float = 0.25,
+    col_2k: int = 2048,
+    col_4k: int = 4096,
+    pad_token_id: int = 0,
+) -> dict:
+    """Pack >= ``min_2k_rows`` 2K docs with >= ``min_4k_fraction`` 4K docs appended on top.
+
+    Reconciles multi-length calibration requirements without halving 2K topic diversity.
+    Saves ``cal_data.safetensors`` atomically alongside a SHA-256 manifest.
+    """
+    import torch
+
+    if isinstance(min_2k_rows, bool) or int(min_2k_rows) < 1:
+        raise ValueError(f"min_2k_rows must be >= 1, got {min_2k_rows!r}")
+    if isinstance(min_4k_fraction, bool) or not math.isfinite(float(min_4k_fraction)):
+        raise ValueError(f"min_4k_fraction must be finite in (0, 1], got {min_4k_fraction!r}")
+    min_f = float(min_4k_fraction)
+    if min_f <= 0.0 or min_f > 1.0:
+        raise ValueError(f"min_4k_fraction must be in (0, 1], got {min_4k_fraction!r}")
+    if int(col_2k) < 1 or int(col_4k) < int(col_2k):
+        raise ValueError(f"expected 1 <= col_2k <= col_4k, got col_2k={col_2k}, col_4k={col_4k}")
+    if isinstance(pad_token_id, bool) or not isinstance(pad_token_id, int) or pad_token_id < 0:
+        raise ValueError(f"pad_token_id must be a non-negative integer, got {pad_token_id!r}")
+
+    n_2k = len(docs_2k)
+    n_4k = len(docs_4k)
+    n_total = n_2k + n_4k
+    if n_2k < int(min_2k_rows):
+        raise ValueError(
+            f"insufficient 2K calibration diversity: got {n_2k} docs, require >= {int(min_2k_rows)}; "
+            "append 4K rows on top of the 2K baseline instead of replacing them"
+        )
+    frac_4k = float(n_4k) / float(n_total) if n_total > 0 else 0.0
+    if frac_4k < min_f - 1e-12:
+        raise ValueError(
+            f"insufficient 4K calibration fraction: got {n_4k}/{n_total} = {frac_4k:.4f}, "
+            f"require >= {min_f:.4f}"
+        )
+
+    rows_2k = _validate_and_pad_rows(docs_2k, int(col_2k), pad_token_id, "docs_2k")
+    rows_4k = _validate_and_pad_rows(docs_4k, int(col_4k), pad_token_id, "docs_4k")
+    raw_lengths = [len(d) for d in docs_2k] + [len(d) for d in docs_4k]
+    rows_2k_padded = [r + [pad_token_id] * (int(col_4k) - int(col_2k)) for r in rows_2k]
+
+    cal_data_2k = torch.tensor(rows_2k, dtype=torch.int64).contiguous()
+    cal_data_4k = torch.tensor(rows_4k, dtype=torch.int64).contiguous()
+    cal_data = torch.tensor(rows_2k_padded + rows_4k, dtype=torch.int64).contiguous()
+    lengths = torch.tensor(raw_lengths, dtype=torch.int64).contiguous()
+
+    target = Path(out_path)
+    meta = {
+        "schema": "multilength_cal_data_v1",
+        "n_2k": str(n_2k),
+        "n_4k": str(n_4k),
+        "n_total": str(n_total),
+        "frac_4k": f"{frac_4k:.6f}",
+        "col_2k": str(int(col_2k)),
+        "col_4k": str(int(col_4k)),
+        "pad_token_id": str(pad_token_id),
+    }
+    atomic_save_file(
+        {
+            "input_ids": cal_data,
+            "cal_data_2k": cal_data_2k,
+            "cal_data_4k": cal_data_4k,
+            "lengths": lengths,
+        },
+        target,
+        metadata=meta,
+    )
+    h_file = hashlib.sha256()
+    with open(target, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h_file.update(chunk)
+    file_sha256 = h_file.hexdigest()
+    tensor_sha256 = hashlib.sha256(cal_data.numpy().tobytes()).hexdigest()
+
+    summary = {
+        "schema": "multilength_cal_data_v1",
+        "out_path": str(target),
+        "n_2k": n_2k,
+        "n_4k": n_4k,
+        "n_total": n_total,
+        "frac_4k": round(frac_4k, 6),
+        "col_2k": int(col_2k),
+        "col_4k": int(col_4k),
+        "min_2k_rows": int(min_2k_rows),
+        "min_4k_fraction": min_f,
+        "pad_token_id": pad_token_id,
+        "keys": ["input_ids", "cal_data_2k", "cal_data_4k", "lengths"],
+        "sha256": file_sha256,
+        "cal_data_sha256": tensor_sha256,
+    }
+    manifest_path = target.with_suffix(".manifest.json")
+    atomic_write_text(manifest_path, json.dumps(summary, indent=1))
+    summary["manifest_path"] = str(manifest_path)
+    return summary
