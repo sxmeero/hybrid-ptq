@@ -170,17 +170,27 @@ class TestQwen4Pipeline(unittest.TestCase):
 
         x = torch.randn(3, 4, requires_grad=True)
         idx = torch.tensor([[0], [1], [0]], dtype=torch.long)
-        w = torch.ones((3, 1), dtype=torch.float32)
+        w = torch.ones((3, 1), dtype=torch.float32, requires_grad=True)
 
         frozen = _make_bank(freeze=True)
         y_frozen = frozen(x, idx, w)
-        self.assertFalse(y_frozen.requires_grad)
+        # B4 fix (v1.1.0 Goal 3): frozen routed experts preserve input & routing gradients.
+        self.assertTrue(y_frozen.requires_grad)
+        y_frozen.sum().backward()
+        self.assertIsNotNone(x.grad)
+        self.assertIsNotNone(w.grad)
+        self.assertIsNone(frozen.gates[0].weight.grad)
+        self.assertIsNone(frozen.svh_gate.grad)
 
+        x2 = torch.randn(3, 4, requires_grad=True)
+        w2 = torch.ones((3, 1), dtype=torch.float32, requires_grad=True)
         unfrozen = _make_bank(freeze=False)
-        y_unfrozen = unfrozen(x, idx, w)
+        y_unfrozen = unfrozen(x2, idx, w2)
         self.assertTrue(y_unfrozen.requires_grad)
         y_unfrozen.sum().backward()
-        self.assertIsNotNone(unfrozen.gates[0].weight.grad)
+        self.assertIsNotNone(unfrozen.svh_gate.grad)
+        self.assertIsNotNone(unfrozen.svh_up.grad)
+        self.assertIsNotNone(unfrozen.svh_down.grad)
 
     def test_cli_dispatch_and_unknown_command(self):
         from hybrid_ptq import cli
