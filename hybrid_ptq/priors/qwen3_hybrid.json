@@ -75,7 +75,18 @@
   "proxy_error_prior": {
     "ref_bits": 2.5,
     "decay_gamma": 2.0,
-    "note": "Trellis MSE proxy scales as e(K) = e(K_ref) * 2^(-gamma * (K - K_ref)); gamma=2 gives 4^-dK. Without measured proxy errors, role base errors are used.",
+    "trellis_mse_ratio": {
+      "1.5": 6.2,
+      "2.0": 2.35,
+      "2.5": 1.0,
+      "3.0": 0.48,
+      "3.5": 0.245,
+      "4.0": 0.13,
+      "5.0": 0.038,
+      "6.0": 0.0125,
+      "8.0": 0.0018
+    },
+    "note": "Empirical EXL3 mul1 trellis MSE ratio relative to 2.5 bpw; decay_gamma retained for legacy schema compatibility. Without measured proxy errors, role base errors are used.",
     "base_per_role": {
       "vocab_out": 0.0002,
       "attn_kv": 0.008,
@@ -100,11 +111,14 @@
     ]
   ],
   "q": 1.00045,
+  "tie_dense_mlp_gate_up": false,
   "byte_model": {
-    "overhead_per_tensor_bytes": 165193,
+    "overhead_mode": "analytic_suh_svh",
+    "marker_bytes_per_tensor": 4,
+    "include_nonquant_guards": true,
     "head_overhead_bytes": 506884,
     "embed_host": true,
-    "note": "Calibrated from Phase 3 P1b EXL3 accounting: trunk bytes = sum(params*K/8) + n_tensors*165193; lm_head overhead 506,884 B."
+    "note": "Analytic EXL3 .suh/.svh overhead ((in_features + out_features) * 2 + 4 B marker) plus FP16/FP32 non-quantized trunk guards (52,486,144 B); total 66.59 MB matches legacy Phase 3 P1b flat calibration (66.58 MB) and keeps Qwen3.8-27B 8.44 GB exact at 8.4378 GB."
   },
   "fp32_guards": {
     "A_log": "fp32",

@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .base import FamilyAdapter, ModelSpec, TensorInfo, register_adapter
+from .base import FamilyAdapter, ModelSpec, SuperTensorGroup, TensorInfo, register_adapter
 
 _LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
 
@@ -134,6 +134,12 @@ class Qwen3HybridAdapter(FamilyAdapter):
             "fp32_guards": ["A_log", "dt_bias"],
             "fp16_guards": ["conv1d", "ssm_norm", "norms", "routers"],
         }
+
+    def super_tensor_groups(
+        self, spec: ModelSpec, prior: dict | None = None
+    ) -> list[SuperTensorGroup]:
+        """Tie attention K/V pairs; keep dense MLP gate/up tying opt-in for 27B exactness."""
+        return super().super_tensor_groups(spec, prior)
 
     def _text_cfg(self, config: dict) -> dict:
         tc = config.get("text_config")

@@ -4,6 +4,7 @@
   "version": 1,
   "description": "Qwen4-35B-A3B (MoE 256 experts + QSA + PLE n-gram sidecar + 4-stream hyper-connections) prior for the global VRAM DP. Routed experts dominate trunk params and use the analytic EXL3 .suh/.svh overhead (in_features + out_features) * 2 bytes; the 20.48B-param Layer-2 PLE n-gram sidecar is excluded from resident VRAM, trunk BPW and DP. QSA indexer >= 6 bits, shared experts and PLE projections 4-6 bits, routers/hyper-connections/norms FP16 guards, A_log/dt_bias FP32.",
   "allowed_bits": [
+    1.5,
     2.0,
     2.5,
     3.0,
@@ -18,6 +19,7 @@
     8.0
   ],
   "allowed_bits_trunk_upgrade": [
+    1.5,
     2.0,
     2.5,
     3.0,
@@ -28,6 +30,7 @@
     8.0
   ],
   "allowed_bits_mid": [
+    1.5,
     2.0,
     2.5,
     3.0,
@@ -46,6 +49,10 @@
     6.0,
     8.0
   ],
+  "uniform_per_layer_roles": [
+    "moe_expert"
+  ],
+  "tie_dense_mlp_gate_up": false,
   "edge_layers": 4,
   "floors": {
     "head_bits": 6.0,
@@ -53,13 +60,18 @@
     "mtp_bits": 5.0,
     "vision_bits": 6.0,
     "edge_min_bits": 2.5,
+    "early_layer_min_bits": {
+      "max_layer": 3,
+      "roles": ["ssm_in", "ssm_gate", "ssm_out"],
+      "min_bits": 4.0
+    },
     "role_min_bits": {
       "attn_kv": 4.0,
       "attn_qo": 2.5,
       "ssm_in": 2.0,
       "ssm_gate": 2.5,
       "ssm_out": 2.5,
-      "moe_expert": 2.0,
+      "moe_expert": 1.5,
       "moe_shared": 4.0,
       "qsa_indexer": 6.0,
       "ple_proj": 4.0
@@ -97,7 +109,18 @@
   "proxy_error_prior": {
     "ref_bits": 2.5,
     "decay_gamma": 2.0,
-    "note": "Prior role proxy errors; Phase 4B uses deterministic clean teacher-forced Hessians and no measured MoE proxy calibration.",
+    "trellis_mse_ratio": {
+      "1.5": 6.2,
+      "2.0": 2.35,
+      "2.5": 1.0,
+      "3.0": 0.48,
+      "3.5": 0.245,
+      "4.0": 0.13,
+      "5.0": 0.038,
+      "6.0": 0.0125,
+      "8.0": 0.0018
+    },
+    "note": "Empirical EXL3 mul1 trellis MSE ratio relative to 2.5 bpw; decay_gamma retained for legacy compatibility. Phase 4B uses deterministic clean teacher-forced Hessians and no measured MoE proxy calibration.",
     "base_per_role": {
       "vocab_out": 0.0002,
       "attn_kv": 0.008,

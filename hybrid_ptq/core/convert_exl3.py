@@ -19,7 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import calibrate
+from . import calibrate, hout_diag
 from .atomic_io import atomic_save_file, atomic_write_text, safe_rmtree
 from .export_stock import analyze_exl3, get_exllamav3_version
 
@@ -78,10 +78,15 @@ def check_exllamav3_api(expected: str = EXPECTED_EXLLAMAV3) -> dict:
         if fn is None:
             raise RuntimeError("exllamav3 conversion allocation/Linear API missing")
     flags = {}
+    stage1_flags = {}
     try:
         help_txt = cm.parser.format_help()
         for fl in ("--recipe", "-eb", "-hb", "-mb", "-cb"):
             flags[fl] = fl in help_txt
+        for fl in ("--out_scales", "-mae", "--moe_affinity_eps", "-cd", "-ngb"):
+            found = fl in help_txt
+            flags[fl] = found
+            stage1_flags[fl] = found
     except Exception:
         pass
     info = {
@@ -91,6 +96,7 @@ def check_exllamav3_api(expected: str = EXPECTED_EXLLAMAV3) -> dict:
         "git_describe": git_describe,
         "api_ok": True,
         "flags": flags,
+        "stage1_flags": stage1_flags,
         "torch": torch.__version__,
     }
     if expected and version:
@@ -161,6 +167,15 @@ def build_convert_argv(
     device: int = 0,
     extra: list[str] | None = None,
     allow_below_floor: bool = False,
+    *,
+    out_scales: str | None = None,
+    hout_dir: str | None = None,
+    cal_data: str | None = None,
+    cal_rows: int | None = None,
+    cal_cols: int | None = None,
+    moe_affinity_eps: float | None = None,
+    ngram_bits: int | None = None,
+    precomputed_hessians: bool = False,
 ) -> list[str]:
     validate_invariants(
         head_bits,
@@ -171,6 +186,35 @@ def build_convert_argv(
         vision_bits=vision_bits,
         allow_below_floor=allow_below_floor,
     )
+    if moe_affinity_eps is not None:
+        if isinstance(moe_affinity_eps, bool):
+            raise ValueError(
+                f"moe_affinity_eps must be a non-negative float, got {moe_affinity_eps!r}"
+            )
+        mae = float(moe_affinity_eps)
+        if not math.isfinite(mae) or mae < 0.0:
+            raise ValueError(f"moe_affinity_eps must be finite >= 0.0, got {moe_affinity_eps!r}")
+        if precomputed_hessians and mae > 0.0:
+            raise ValueError(
+                "ExLlamaV3 silently disables -mae (moe_affinity_eps) when precomputed Hessians "
+                "set state=None (convert_model.py:1705); use online_convert() with -cd and "
+                "--hessians {hout_dir} (no 'hin' files) instead"
+            )
+    if out_scales is not None:
+        if not isinstance(out_scales, str) or not out_scales.strip():
+            raise ValueError(
+                f"out_scales must be a non-empty string (e.g. 'auto' or 'yaqa'), got {out_scales!r}"
+            )
+    if ngram_bits is not None:
+        if isinstance(ngram_bits, bool):
+            raise ValueError(f"ngram_bits must be an integer in [1, 8], got {ngram_bits!r}")
+        nb = float(ngram_bits)
+        if not math.isfinite(nb) or abs(nb - round(nb)) > 1e-9 or not (1 <= int(round(nb)) <= 8):
+            raise ValueError(f"ngram_bits must be an integer in [1, 8], got {ngram_bits!r}")
+    if extra and any(tok == "-mar" or str(tok).startswith("-mar=") for tok in extra):
+        raise ValueError(
+            "nonexistent flag '-mar' is forbidden; use moe_affinity_eps ('-mae') instead"
+        )
     argv = [
         "-i",
         str(hf_dir),
@@ -197,6 +241,20 @@ def build_convert_argv(
         argv += ["--recipe", str(recipe)]
     if vision_bits is not None:
         argv += ["--vision_bits", str(vision_bits)]
+    if out_scales is not None:
+        argv += ["--out_scales", out_scales.strip()]
+    if hout_dir is not None:
+        argv += ["--hessians", str(hout_dir)]
+    if cal_data is not None:
+        argv += ["-cd", str(cal_data)]
+    if cal_rows is not None:
+        argv += ["-cr", str(int(cal_rows))]
+    if cal_cols is not None:
+        argv += ["-cc", str(int(cal_cols))]
+    if moe_affinity_eps is not None:
+        argv += ["-mae", str(moe_affinity_eps)]
+    if ngram_bits is not None:
+        argv += ["-ngb", str(int(round(float(ngram_bits))))]
     if extra:
         argv += list(extra)
     return argv
@@ -320,8 +378,130 @@ def streamed_convert(
     return res
 
 
+def online_convert(
+    hf_dir: str,
+    work_dir: str,
+    out_dir: str,
+    bits: float,
+    cal_data: str,
+    recipe: str | None = None,
+    head_bits: float = 6.0,
+    mtp_bits: float | None = 5.0,
+    embed_bits: float = 16.0,
+    codebook: str = "mul1",
+    vision_bits: float | None = None,
+    device: int = 0,
+    extra: list[str] | None = None,
+    resident_cap_gb: float | None = None,
+    allow_below_floor: bool = False,
+    *,
+    hout_dir: str | None = None,
+    out_scales: str | None = "yaqa",
+    moe_affinity_eps: float | None = 0.05,
+    ngram_bits: int | None = None,
+    cal_rows: int | None = None,
+    cal_cols: int | None = None,
+) -> dict:
+    """Run Stage-1 online quantized-stream EXL3 conversion (live ``state``, no ``hin`` probe).
+
+    Supports ``--out_scales yaqa`` paired with a validated ``hout_dir`` (strictly ZERO ``"hin"``
+    keys), ``-mae`` MoE affinity regularization, and ``-ngb`` sidecar bitwidth.
+    """
+    import torch
+    from exllamav3.conversion import convert_model as cm
+
+    validate_invariants(
+        head_bits,
+        embed_bits,
+        mtp_bits,
+        codebook,
+        bits=bits,
+        vision_bits=vision_bits,
+        allow_below_floor=allow_below_floor,
+    )
+    if resident_cap_gb is not None and (
+        not math.isfinite(float(resident_cap_gb)) or float(resident_cap_gb) <= 0.0
+    ):
+        raise ValueError(f"invalid resident_cap_gb: {resident_cap_gb}")
+    if not cal_data or not Path(cal_data).is_file():
+        raise FileNotFoundError(f"cal_data file does not exist: {cal_data!r}")
+    hout_validation = None
+    if hout_dir is not None:
+        hout_validation = hout_diag.validate_hout_dir(hout_dir)
+
+    argv = build_convert_argv(
+        hf_dir,
+        work_dir,
+        out_dir,
+        bits,
+        recipe,
+        head_bits,
+        mtp_bits,
+        embed_bits,
+        codebook,
+        vision_bits,
+        device,
+        extra,
+        allow_below_floor=allow_below_floor,
+        out_scales=out_scales,
+        hout_dir=hout_dir,
+        cal_data=cal_data,
+        cal_rows=cal_rows,
+        cal_cols=cal_cols,
+        moe_affinity_eps=moe_affinity_eps,
+        ngram_bits=ngram_bits,
+        precomputed_hessians=False,
+    )
+    os.makedirs(work_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_dir)), exist_ok=True)
+    t0 = time.time()
+    prev_grad = torch.is_grad_enabled()
+    torch.set_grad_enabled(False)
+    try:
+        args = cm.parser.parse_args(argv)
+        in_args, job_state, ok, err = cm.prepare(args)
+        if not ok:
+            raise RuntimeError(f"convert_model.prepare failed: {err}")
+        cm.main(in_args, job_state)
+    finally:
+        torch.set_grad_enabled(prev_grad)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    elapsed = round(time.time() - t0, 1)
+    acct = analyze_exl3(out_dir)
+    res = {
+        "out_dir": out_dir,
+        "mode": "online",
+        "argv": argv,
+        "bits": bits,
+        "head_bits": head_bits,
+        "embed_bits": embed_bits,
+        "mtp_bits": mtp_bits,
+        "codebook": codebook,
+        "cal_data": str(cal_data),
+        "hout_dir": str(hout_dir) if hout_dir is not None else None,
+        "hout_validation": hout_validation,
+        "out_scales": out_scales,
+        "moe_affinity_eps": moe_affinity_eps,
+        "ngram_bits": ngram_bits,
+        "accounting": acct,
+        "sec": elapsed,
+    }
+    if resident_cap_gb is not None:
+        res["resident_cap_gb"] = float(resident_cap_gb)
+        res["resident_cap_ok"] = bool(
+            acct["resident_gb_excl_mtp_host_embed"] <= float(resident_cap_gb) + 1e-9
+        )
+        if not res["resident_cap_ok"]:
+            raise RuntimeError(
+                f"converted resident_gb {acct['resident_gb_excl_mtp_host_embed']} > cap {resident_cap_gb}"
+            )
+    return res
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Streamed stock EXL3 conversion")
+    ap = argparse.ArgumentParser(description="Streamed or online stock EXL3 conversion")
     ap.add_argument("--check-api", action="store_true", help="only verify ExLlamaV3 API/version")
     ap.add_argument("--hf-dir")
     ap.add_argument("--work-dir")
@@ -345,6 +525,26 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="explicitly allow head_bits < 6.0 for ablations",
     )
+    ap.add_argument(
+        "--online",
+        action="store_true",
+        default=False,
+        help="use Stage-1 online quantized-stream conversion (live state, -cd, optional hout_dir/-mae)",
+    )
+    ap.add_argument("--cal-data", default=None, help="calibration dataset path (-cd) for --online")
+    ap.add_argument("--cal-rows", type=int, default=None, help="calibration rows (-cr)")
+    ap.add_argument(
+        "--cal-cols", type=int, default=None, help="calibration columns (-cc, e.g. 4096)"
+    )
+    ap.add_argument("--hout-dir", default=None, help="validated hout_diag directory (--hessians)")
+    ap.add_argument("--out-scales", default=None, help="ExLlamaV3 --out_scales (e.g. yaqa or auto)")
+    ap.add_argument(
+        "--moe-affinity-eps",
+        type=float,
+        default=None,
+        help="ExLlamaV3 -mae MoE affinity epsilon (online mode only)",
+    )
+    ap.add_argument("--ngram-bits", type=int, default=None, help="PLE n-gram sidecar bits (-ngb)")
     ap.add_argument("--stream-repo", default=calibrate.REPO_ID)
     ap.add_argument("--stream-prefix", default=calibrate.PREFIX)
     ap.add_argument("--stream-tmp", default=None)
@@ -359,42 +559,85 @@ def main(argv: list[str] | None = None) -> int:
     if not (args.hf_dir and args.work_dir and args.out_dir):
         ap.error("--hf-dir --work-dir --out-dir required")
     mtp_bits = None if args.no_mtp else args.mtp_bits
-    res = streamed_convert(
-        args.hf_dir,
-        args.work_dir,
-        args.out_dir,
-        args.bits,
-        args.recipe,
-        args.head_bits,
-        mtp_bits,
-        args.embed_bits,
-        args.codebook,
-        args.stream_repo,
-        args.stream_prefix,
-        args.stream_tmp,
-        args.device,
-        args.vision_bits,
-        resident_cap_gb=args.resident_cap_gb,
-        allow_below_floor=bool(args.allow_below_floor),
-    )
-    print(
-        json.dumps(
-            {
-                k: res[k]
-                for k in (
-                    "out_dir",
-                    "bits",
-                    "head_bits",
-                    "embed_bits",
-                    "mtp_bits",
-                    "stream",
-                    "accounting",
-                    "sec",
-                )
-            },
-            indent=1,
+    if args.online:
+        if not args.cal_data:
+            ap.error("--cal-data is required with --online")
+        res = online_convert(
+            args.hf_dir,
+            args.work_dir,
+            args.out_dir,
+            args.bits,
+            args.cal_data,
+            args.recipe,
+            args.head_bits,
+            mtp_bits,
+            args.embed_bits,
+            args.codebook,
+            args.vision_bits,
+            args.device,
+            resident_cap_gb=args.resident_cap_gb,
+            allow_below_floor=bool(args.allow_below_floor),
+            hout_dir=args.hout_dir,
+            out_scales=args.out_scales,
+            moe_affinity_eps=args.moe_affinity_eps,
+            ngram_bits=args.ngram_bits,
+            cal_rows=args.cal_rows,
+            cal_cols=args.cal_cols,
         )
-    )
+        print_keys = (
+            "out_dir",
+            "mode",
+            "bits",
+            "head_bits",
+            "embed_bits",
+            "mtp_bits",
+            "out_scales",
+            "moe_affinity_eps",
+            "ngram_bits",
+            "accounting",
+            "sec",
+        )
+    else:
+        if args.moe_affinity_eps is not None and float(args.moe_affinity_eps) > 0.0:
+            raise ValueError(
+                "ExLlamaV3 silently disables -mae in precomputed streamed mode (state=None); "
+                "pass --online with --cal-data instead"
+            )
+        extra: list[str] = []
+        if args.out_scales is not None:
+            extra += ["--out_scales", args.out_scales]
+        if args.ngram_bits is not None:
+            extra += ["-ngb", str(int(args.ngram_bits))]
+        res = streamed_convert(
+            args.hf_dir,
+            args.work_dir,
+            args.out_dir,
+            args.bits,
+            args.recipe,
+            args.head_bits,
+            mtp_bits,
+            args.embed_bits,
+            args.codebook,
+            args.stream_repo,
+            args.stream_prefix,
+            args.stream_tmp,
+            args.device,
+            args.vision_bits,
+            extra=extra or None,
+            resident_cap_gb=args.resident_cap_gb,
+            allow_below_floor=bool(args.allow_below_floor),
+        )
+        print_keys = (
+            "out_dir",
+            "bits",
+            "head_bits",
+            "embed_bits",
+            "mtp_bits",
+            "stream",
+            "accounting",
+            "sec",
+        )
+    print(json.dumps({k: res[k] for k in print_keys if k in res}, indent=1))
     if args.out_json:
         atomic_write_text(args.out_json, json.dumps(res, indent=1))
     return 0

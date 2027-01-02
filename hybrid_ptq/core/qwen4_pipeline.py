@@ -39,6 +39,81 @@ from .atomic_io import atomic_save_file, atomic_torch_save, atomic_write_text, s
 from .export_stock import analyze_exl3
 
 EXPECTED_EXLLAMAV3 = "1.7.6"
+QWEN4_1207_MTP_COMMIT = "c93e56b887"
+
+
+def check_qwen4_mtp_snapshot(hf_dir: str | Path) -> dict:
+    """Read-only metadata check for the Qwen4 1207 MTP snapshot commit (``c93e56b887``)."""
+    d = Path(hf_dir)
+    detected_commit: str | None = None
+    source: str | None = None
+    has_mtp_config = False
+
+    cfg_path = d / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+            if isinstance(tc, dict):
+                n_mtp = tc.get("num_nextn_predict_layers")
+                has_mtp_config = bool(
+                    (n_mtp is not None and int(n_mtp) > 0)
+                    or any("mtp" in str(k).lower() for k in tc)
+                )
+            for k in ("_commit_hash", "commit_hash", "revision"):
+                val = cfg.get(k)
+                if isinstance(val, str) and val.strip():
+                    detected_commit = val.strip()
+                    source = f"config.json:{k}"
+                    break
+        except Exception:
+            pass
+
+    if detected_commit is None:
+        head_file = d / ".git" / "HEAD"
+        if head_file.is_file():
+            try:
+                head_txt = head_file.read_text(encoding="utf-8").strip()
+                if head_txt.startswith("ref: "):
+                    ref_rel = head_txt[5:].strip()
+                    ref_path = d / ".git" / ref_rel
+                    if ref_path.is_file():
+                        detected_commit = ref_path.read_text(encoding="utf-8").strip()
+                        source = f".git/{ref_rel}"
+                elif head_txt:
+                    detected_commit = head_txt
+                    source = ".git/HEAD"
+            except Exception:
+                pass
+
+    if detected_commit is None:
+        # Check HF cache layout: .../snapshots/<commit>
+        parts = d.resolve().parts
+        if "snapshots" in parts:
+            idx = len(parts) - 1 - parts[::-1].index("snapshots")
+            if idx + 1 < len(parts):
+                detected_commit = parts[idx + 1]
+                source = "hf_snapshots_path"
+        elif (d / "refs" / "main").is_file():
+            try:
+                detected_commit = (d / "refs" / "main").read_text(encoding="utf-8").strip()
+                source = "refs/main"
+            except Exception:
+                pass
+
+    matches: bool | None = None
+    if detected_commit:
+        matches = detected_commit.lower().startswith(QWEN4_1207_MTP_COMMIT.lower())
+
+    return {
+        "hf_dir": str(d),
+        "exists": d.is_dir(),
+        "expected_commit": QWEN4_1207_MTP_COMMIT,
+        "detected_commit": detected_commit,
+        "matches_1207_mtp": matches,
+        "has_mtp_config": has_mtp_config,
+        "source": source,
+    }
 
 
 def log(msg: str, prefix: str = "qwen4") -> None:
@@ -620,31 +695,35 @@ def make_probe_dir(dir_: str) -> str:
     return probe_dir
 
 
-def convert_qwen4(
+def build_convert_qwen4_argv(
     hf_dir: str,
     out_dir: str,
     work_dir: str,
     recipe: str,
-    hessian_store: str,
     bits: float,
+    *,
+    hessian_mode: str = "precomputed",
+    hessian_store: str | None = None,
+    probe_dir: str | None = None,
+    cal_data: str | None = None,
+    hout_dir: str | None = None,
+    out_scales: str | None = None,
+    moe_affinity_eps: float | None = None,
     head_bits: float = 6.0,
     mtp_bits: float = 5.0,
     embed_bits: float = 16.0,
     vision_bits: float = 6.0,
     ngram_bits: int = 8,
+    ngram_path: str | None = None,
     codebook: str = "mul1",
     device: int = 0,
-    resident_cap_gb: float = 12.0,
     shard_size_mb: int = 4096,
-    out_json: str | None = None,
+    cal_rows: int = 8,
+    cal_cols: int = 2048,
     max_module: int | None = None,
     allow_below_floor: bool = False,
-    cs_search: int | None = None,
-) -> dict:
-    from exllamav3.conversion import convert_model as cm
-
-    from . import calibrate
-
+) -> list[str]:
+    """Build ExLlamaV3 ``convert_model`` argv for precomputed or online Stage-1 Qwen4 conversion."""
     validate_qwen4_convert_args(
         bits,
         head_bits,
@@ -655,25 +734,17 @@ def convert_qwen4(
         codebook,
         allow_below_floor=allow_below_floor,
     )
-    os.makedirs(out_dir, exist_ok=True)
-    os.makedirs(work_dir, exist_ok=True)
-    # Reject stale output checkpoints but allow a prepared ngram sidecar in out_dir.
-    stale = [
-        p.name
-        for p in Path(out_dir).glob("*.safetensors")
-        if p.name != "ngram_embedding.safetensors"
-    ]
-    if stale:
-        raise FileExistsError(f"out_dir already contains model shards: {stale[:5]}")
-    ngram_path = prepare_ngram_file(
-        hf_dir, out_dir, ngram_bits=ngram_bits, device=device, cs_search=cs_search
-    )
-    cal_data = Path(hessian_store) / "cal_data.safetensors"
-    probe_root = tempfile.mkdtemp(prefix="hybrid_ptq_q4probe_", dir=work_dir)
-    probe_dir = make_probe_dir(probe_root)
-    manifest = loader_manifest(hessian_store)
-    cal_rows = int(manifest.get("cal_rows", 8))
-    cal_cols = int(manifest.get("cal_cols", 2048))
+    if hessian_mode not in ("precomputed", "online"):
+        raise ValueError(f"hessian_mode must be 'precomputed' or 'online', got {hessian_mode!r}")
+    if moe_affinity_eps is not None:
+        if isinstance(moe_affinity_eps, bool):
+            raise ValueError(f"moe_affinity_eps must be finite >= 0.0, got {moe_affinity_eps!r}")
+        mae = float(moe_affinity_eps)
+        if not math.isfinite(mae) or mae < 0.0:
+            raise ValueError(f"moe_affinity_eps must be finite >= 0.0, got {moe_affinity_eps!r}")
+    if out_scales is not None and (not isinstance(out_scales, str) or not out_scales.strip()):
+        raise ValueError(f"out_scales must be a non-empty string, got {out_scales!r}")
+
     argv = [
         "-i",
         str(hf_dir),
@@ -693,52 +764,255 @@ def convert_qwen4(
         str(int(vision_bits)),
         "-ngb",
         str(int(ngram_bits)),
-        "-ngf",
-        ngram_path,
+    ]
+    if ngram_path is not None:
+        argv += ["-ngf", str(ngram_path)]
+    argv += [
         "-cb",
         codebook,
         "-d",
         str(int(device)),
         "-rcp",
         str(recipe),
-        "-hess",
-        probe_dir,
-        "-cr",
-        str(cal_rows),
-        "-cc",
-        str(cal_cols),
-        "-ss",
-        str(int(shard_size_mb)),
     ]
+
+    if hessian_mode == "precomputed":
+        if moe_affinity_eps is not None and float(moe_affinity_eps) > 0.0:
+            raise ValueError(
+                "ExLlamaV3 silently disables -mae (moe_affinity_eps) in precomputed Hessian mode "
+                "when state=None (convert_model.py:1705); use hessian_mode='online' with "
+                "cal_data and optional hout_dir (no 'hin' files) instead"
+            )
+        eff_hess = probe_dir or hessian_store
+        if not eff_hess:
+            raise ValueError("hessian_mode='precomputed' requires hessian_store or probe_dir")
+        argv += [
+            "-hess",
+            str(eff_hess),
+            "-cr",
+            str(cal_rows),
+            "-cc",
+            str(cal_cols),
+        ]
+        if out_scales is not None:
+            argv += ["--out_scales", out_scales.strip()]
+    else:
+        if not cal_data:
+            raise ValueError("hessian_mode='online' requires cal_data (-cd)")
+        argv += ["-cd", str(cal_data)]
+        if cal_rows is not None:
+            argv += ["-cr", str(int(cal_rows))]
+        if cal_cols is not None:
+            argv += ["-cc", str(int(cal_cols))]
+        if hout_dir is not None:
+            argv += ["--hessians", str(hout_dir)]
+        if out_scales is not None:
+            argv += ["--out_scales", out_scales.strip()]
+        if moe_affinity_eps is not None:
+            argv += ["-mae", str(moe_affinity_eps)]
+
+    argv += ["-ss", str(int(shard_size_mb))]
     if max_module is not None:
         argv += ["--max_module", str(int(max_module))]
+    return argv
+
+
+def convert_qwen4(
+    hf_dir: str,
+    out_dir: str,
+    work_dir: str,
+    recipe: str,
+    hessian_store: str | None = None,
+    bits: float = 2.5,
+    head_bits: float = 6.0,
+    mtp_bits: float = 5.0,
+    embed_bits: float = 16.0,
+    vision_bits: float = 6.0,
+    ngram_bits: int = 8,
+    codebook: str = "mul1",
+    device: int = 0,
+    resident_cap_gb: float = 12.0,
+    shard_size_mb: int = 4096,
+    out_json: str | None = None,
+    max_module: int | None = None,
+    allow_below_floor: bool = False,
+    cs_search: int | None = None,
+    *,
+    hessian_mode: str = "precomputed",
+    cal_data: str | None = None,
+    cal_rows: int | None = None,
+    cal_cols: int | None = None,
+    hout_dir: str | None = None,
+    out_scales: str | None = None,
+    moe_affinity_eps: float | None = None,
+) -> dict:
+    from exllamav3.conversion import convert_model as cm
+
+    from . import calibrate, hout_diag
+
+    validate_qwen4_convert_args(
+        bits,
+        head_bits,
+        mtp_bits,
+        embed_bits,
+        vision_bits,
+        ngram_bits,
+        codebook,
+        allow_below_floor=allow_below_floor,
+    )
+    if hessian_mode not in ("precomputed", "online"):
+        raise ValueError(f"hessian_mode must be 'precomputed' or 'online', got {hessian_mode!r}")
+    if hessian_mode == "precomputed":
+        if moe_affinity_eps is not None and float(moe_affinity_eps) > 0.0:
+            raise ValueError(
+                "ExLlamaV3 silently disables -mae (moe_affinity_eps) in precomputed Hessian mode "
+                "when state=None (convert_model.py:1705); use hessian_mode='online' instead"
+            )
+        if not hessian_store:
+            raise ValueError("hessian_mode='precomputed' requires hessian_store")
+    else:
+        if not cal_data or not Path(cal_data).is_file():
+            raise FileNotFoundError(
+                f"hessian_mode='online' requires existing cal_data: {cal_data!r}"
+            )
+        if hout_dir is not None:
+            hout_diag.validate_hout_dir(hout_dir)
+
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(work_dir, exist_ok=True)
+    # Reject stale output checkpoints but allow a prepared ngram sidecar in out_dir.
+    stale = [
+        p.name
+        for p in Path(out_dir).glob("*.safetensors")
+        if p.name != "ngram_embedding.safetensors"
+    ]
+    if stale:
+        raise FileExistsError(f"out_dir already contains model shards: {stale[:5]}")
+
+    eff_cs_search = cs_search if cs_search is not None else (5 if int(ngram_bits) <= 6 else None)
+    ngram_path = prepare_ngram_file(
+        hf_dir, out_dir, ngram_bits=ngram_bits, device=device, cs_search=eff_cs_search
+    )
+
+    probe_root = None
+    loader = None
+    eff_out_scales = out_scales
+    eff_mae = moe_affinity_eps
+    if hessian_mode == "precomputed":
+        assert_store = str(hessian_store)
+        cal_data_path = Path(assert_store) / "cal_data.safetensors"
+        probe_root = tempfile.mkdtemp(prefix="hybrid_ptq_q4probe_", dir=work_dir)
+        probe_dir = make_probe_dir(probe_root)
+        manifest = loader_manifest(assert_store)
+        cal_rows = int(manifest.get("cal_rows", 8))
+        cal_cols = int(manifest.get("cal_cols", 2048))
+        argv = build_convert_qwen4_argv(
+            hf_dir,
+            out_dir,
+            work_dir,
+            recipe,
+            bits,
+            hessian_mode="precomputed",
+            hessian_store=assert_store,
+            probe_dir=probe_dir,
+            out_scales=eff_out_scales,
+            moe_affinity_eps=eff_mae,
+            head_bits=head_bits,
+            mtp_bits=mtp_bits,
+            embed_bits=embed_bits,
+            vision_bits=vision_bits,
+            ngram_bits=ngram_bits,
+            ngram_path=ngram_path,
+            codebook=codebook,
+            device=device,
+            shard_size_mb=shard_size_mb,
+            cal_rows=cal_rows,
+            cal_cols=cal_cols,
+            max_module=max_module,
+            allow_below_floor=allow_below_floor,
+        )
+        loader = Qwen4CleanHessianLoader(assert_store, cm.get_H_data)
+        if cal_data_path.exists():
+            log(f"using precomputed clean Hessians; cal_data={cal_data_path}")
+    else:
+        if eff_out_scales is None and hout_dir is not None:
+            eff_out_scales = "yaqa"
+        if eff_mae is None:
+            eff_mae = 0.05
+        eff_cal_rows = cal_rows
+        eff_cal_cols = cal_cols
+        if (eff_cal_rows is None or eff_cal_cols is None) and cal_data and Path(cal_data).is_file():
+            try:
+                from safetensors import safe_open
+
+                with safe_open(str(cal_data), framework="pt", device="cpu") as sf:
+                    key = "input_ids" if "input_ids" in sf.keys() else next(iter(sf.keys()), None)
+                    if key is not None:
+                        shp = sf.get_slice(key).get_shape()
+                        if len(shp) == 2:
+                            if eff_cal_rows is None:
+                                eff_cal_rows = int(shp[0])
+                            if eff_cal_cols is None:
+                                eff_cal_cols = int(shp[1])
+            except Exception:
+                pass
+        argv = build_convert_qwen4_argv(
+            hf_dir,
+            out_dir,
+            work_dir,
+            recipe,
+            bits,
+            hessian_mode="online",
+            cal_data=cal_data,
+            hout_dir=hout_dir,
+            out_scales=eff_out_scales,
+            moe_affinity_eps=eff_mae,
+            head_bits=head_bits,
+            mtp_bits=mtp_bits,
+            embed_bits=embed_bits,
+            vision_bits=vision_bits,
+            ngram_bits=ngram_bits,
+            ngram_path=ngram_path,
+            codebook=codebook,
+            device=device,
+            shard_size_mb=shard_size_mb,
+            cal_rows=eff_cal_rows,
+            cal_cols=eff_cal_cols,
+            max_module=max_module,
+            allow_below_floor=allow_below_floor,
+        )
 
     lock = calibrate.set_deterministic(1234)
     args = cm.parser.parse_args(argv)
-    loader = Qwen4CleanHessianLoader(hessian_store, cm.get_H_data)
-    # No calibration forward pass: Hessians are clean teacher-forced, precomputed above.
-    if cal_data.exists():
-        log(f"using precomputed clean Hessians; cal_data={cal_data}")
     orig_get_h = cm.get_H_data
     t0 = time.time()
     log(
-        f"starting stock EXL3 v1.7.6 Qwen4 conversion: bits={bits} head={head_bits} "
+        f"starting stock EXL3 Qwen4 conversion ({hessian_mode}): bits={bits} head={head_bits} "
         f"mtp={mtp_bits} embed={embed_bits} vision={vision_bits} ngram={ngram_bits} "
-        f"recipe={recipe} hessians={hessian_store}"
+        f"out_scales={eff_out_scales} mae={eff_mae} recipe={recipe}"
     )
     prev_grad = torch.is_grad_enabled()
     torch.set_grad_enabled(False)
     try:
         with qwen4_ple_quant_patch():
-            cm.get_H_data = loader.get_H_data
+            if loader is not None:
+                cm.get_H_data = loader.get_H_data
             in_args, job_state, ok, err = cm.prepare(args)
             if not ok:
                 raise RuntimeError(f"convert_model.prepare failed: {err}")
-            cm.main(in_args, job_state)
+            try:
+                cm.main(in_args, job_state)
+            except SystemExit as exc:
+                if max_module is not None and exc.code in (None, 0):
+                    log(f"convert_model stopped cleanly at --max_module {max_module}")
+                else:
+                    raise
     finally:
         torch.set_grad_enabled(prev_grad)
-        cm.get_H_data = orig_get_h
-        safe_rmtree(probe_root, ignore_errors=True)
+        if loader is not None:
+            cm.get_H_data = orig_get_h
+        if probe_root is not None:
+            safe_rmtree(probe_root, ignore_errors=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -747,6 +1021,7 @@ def convert_qwen4(
     res = {
         "out_dir": os.path.abspath(out_dir),
         "hf_dir": os.path.abspath(hf_dir),
+        "hessian_mode": hessian_mode,
         "argv": argv,
         "bits": float(bits),
         "head_bits": float(head_bits),
@@ -754,9 +1029,14 @@ def convert_qwen4(
         "mtp_bits": float(mtp_bits),
         "vision_bits": float(vision_bits),
         "ngram_bits": int(ngram_bits),
+        "cs_search": eff_cs_search,
+        "out_scales": eff_out_scales,
+        "moe_affinity_eps": eff_mae,
+        "cal_data": os.path.abspath(cal_data) if cal_data else None,
+        "hout_dir": os.path.abspath(hout_dir) if hout_dir else None,
         "codebook": codebook,
-        "hessian_store": os.path.abspath(hessian_store),
-        "hessian_stats": loader.stats,
+        "hessian_store": os.path.abspath(hessian_store) if hessian_store else None,
+        "hessian_stats": loader.stats if loader is not None else None,
         "deterministic": lock,
         "accounting": acct,
         "resident_cap_gb": float(resident_cap_gb),
@@ -809,7 +1089,24 @@ def main(argv: list[str] | None = None) -> int:
     p3.add_argument("--out-dir", required=True)
     p3.add_argument("--work-dir", required=True)
     p3.add_argument("--recipe", required=True)
-    p3.add_argument("--hessian-dir", required=True)
+    p3.add_argument("--hessian-dir", default=None)
+    p3.add_argument(
+        "--hessian-mode",
+        choices=("precomputed", "online"),
+        default="precomputed",
+        help="precomputed clean teacher Hessians (default) or Stage-1 online quantized-stream",
+    )
+    p3.add_argument("--cal-data", default=None, help="cal_data.safetensors (-cd) for online mode")
+    p3.add_argument(
+        "--hout-dir", default=None, help="validated hout_diag dir (--hessians, no 'hin' keys)"
+    )
+    p3.add_argument("--out-scales", default=None, help="ExLlamaV3 --out_scales (e.g. yaqa or auto)")
+    p3.add_argument(
+        "--moe-affinity-eps",
+        type=float,
+        default=None,
+        help="ExLlamaV3 -mae MoE affinity epsilon (online mode only)",
+    )
     p3.add_argument("--bits", type=float, required=True)
     p3.add_argument("--head-bits", type=float, default=6.0)
     p3.add_argument("--mtp-bits", type=float, default=5.0)
@@ -874,6 +1171,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.cmd == "convert":
+        if args.hessian_mode == "precomputed" and not args.hessian_dir:
+            ap.error("--hessian-dir is required for --hessian-mode precomputed")
+        if args.hessian_mode == "online" and not args.cal_data:
+            ap.error("--cal-data is required for --hessian-mode online")
         res = convert_qwen4(
             args.hf_dir,
             args.out_dir,
@@ -894,6 +1195,11 @@ def main(argv: list[str] | None = None) -> int:
             args.max_module,
             allow_below_floor=bool(args.allow_below_floor),
             cs_search=args.cs_search,
+            hessian_mode=args.hessian_mode,
+            cal_data=args.cal_data,
+            hout_dir=args.hout_dir,
+            out_scales=args.out_scales,
+            moe_affinity_eps=args.moe_affinity_eps,
         )
         print(
             json.dumps(
