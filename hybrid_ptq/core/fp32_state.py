@@ -32,13 +32,22 @@ def is_state_name(name: str) -> bool:
     return stripped.endswith("_state") or stripped.endswith("_states")
 
 
-def cast_recurrent_to_fp32(obj: Any, in_state: bool = False) -> int:
+_CONTAINER_ATTRS = ("layers", "layer_caches", "cache_layers")
+
+
+def cast_recurrent_to_fp32(obj: Any, in_state: bool = False, _seen: set[int] | None = None) -> int:
     """Recursively cast floating recurrent-state tensors to float32. Returns tensors cast."""
     import torch
 
+    if _seen is None:
+        _seen = set()
     n = 0
-    if isinstance(obj, torch.Tensor):
+    if isinstance(obj, torch.Tensor) or obj is None:
         return 0
+    obj_id = id(obj)
+    if obj_id in _seen:
+        return 0
+    _seen.add(obj_id)
     if isinstance(obj, dict):
         for k, v in list(obj.items()):
             child_state = in_state or is_state_name(str(k))
@@ -47,7 +56,7 @@ def cast_recurrent_to_fp32(obj: Any, in_state: bool = False) -> int:
                     obj[k] = v.float()
                     n += 1
             else:
-                n += cast_recurrent_to_fp32(v, in_state=child_state)
+                n += cast_recurrent_to_fp32(v, in_state=child_state, _seen=_seen)
         return n
     if isinstance(obj, list):
         for i, v in enumerate(obj):
@@ -56,10 +65,10 @@ def cast_recurrent_to_fp32(obj: Any, in_state: bool = False) -> int:
                     obj[i] = v.float()
                     n += 1
             else:
-                n += cast_recurrent_to_fp32(v, in_state=in_state)
+                n += cast_recurrent_to_fp32(v, in_state=in_state, _seen=_seen)
         return n
     if isinstance(obj, tuple):
-        return sum(cast_recurrent_to_fp32(v, in_state=in_state) for v in obj)
+        return sum(cast_recurrent_to_fp32(v, in_state=in_state, _seen=_seen) for v in obj)
     if hasattr(obj, "__dict__"):
         for k, v in list(vars(obj).items()):
             child_state = in_state or is_state_name(k)
@@ -69,17 +78,27 @@ def cast_recurrent_to_fp32(obj: Any, in_state: bool = False) -> int:
                     n += 1
             elif isinstance(v, (dict, list, tuple)) or hasattr(v, "__dict__"):
                 if child_state:
-                    n += cast_recurrent_to_fp32(v, in_state=True)
+                    n += cast_recurrent_to_fp32(v, in_state=True, _seen=_seen)
+                elif k in _CONTAINER_ATTRS:
+                    n += cast_recurrent_to_fp32(v, in_state=False, _seen=_seen)
         return n
     return n
 
 
-def inspect_recurrent_dtypes(obj: Any, prefix: str = "", in_state: bool = False) -> dict[str, str]:
+def inspect_recurrent_dtypes(
+    obj: Any, prefix: str = "", in_state: bool = False, _seen: set[int] | None = None
+) -> dict[str, str]:
     import torch
 
+    if _seen is None:
+        _seen = set()
     out: dict[str, str] = {}
-    if isinstance(obj, torch.Tensor):
+    if isinstance(obj, torch.Tensor) or obj is None:
         return out
+    obj_id = id(obj)
+    if obj_id in _seen:
+        return out
+    _seen.add(obj_id)
     if isinstance(obj, dict):
         for k, v in obj.items():
             name = f"{prefix}.{k}" if prefix else str(k)
@@ -88,7 +107,7 @@ def inspect_recurrent_dtypes(obj: Any, prefix: str = "", in_state: bool = False)
                 if v.is_floating_point() and child_state:
                     out[name] = str(v.dtype)
             else:
-                out.update(inspect_recurrent_dtypes(v, name, in_state=child_state))
+                out.update(inspect_recurrent_dtypes(v, name, in_state=child_state, _seen=_seen))
     elif isinstance(obj, (list, tuple)):
         for i, v in enumerate(obj):
             item_name = f"{prefix}[{i}]"
@@ -96,7 +115,7 @@ def inspect_recurrent_dtypes(obj: Any, prefix: str = "", in_state: bool = False)
                 if in_state and v.is_floating_point():
                     out[item_name] = str(v.dtype)
             else:
-                out.update(inspect_recurrent_dtypes(v, item_name, in_state=in_state))
+                out.update(inspect_recurrent_dtypes(v, item_name, in_state=in_state, _seen=_seen))
     elif hasattr(obj, "__dict__"):
         for k, v in vars(obj).items():
             name = f"{prefix}.{k}" if prefix else k
@@ -105,7 +124,11 @@ def inspect_recurrent_dtypes(obj: Any, prefix: str = "", in_state: bool = False)
                 if v.is_floating_point() and child_state:
                     out[name] = str(v.dtype)
             elif child_state and (isinstance(v, (dict, list, tuple)) or hasattr(v, "__dict__")):
-                out.update(inspect_recurrent_dtypes(v, name, in_state=True))
+                out.update(inspect_recurrent_dtypes(v, name, in_state=True, _seen=_seen))
+            elif k in _CONTAINER_ATTRS and (
+                isinstance(v, (dict, list, tuple)) or hasattr(v, "__dict__")
+            ):
+                out.update(inspect_recurrent_dtypes(v, name, in_state=False, _seen=_seen))
     return out
 
 

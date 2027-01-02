@@ -285,7 +285,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         return COMMANDS[cmd](rest)
-    except (ValueError, KeyError, OSError, OverflowError, RuntimeError) as exc:
+    except ImportError as exc:
+        print(
+            f"error: missing optional dependency ({exc}); "
+            "install GPU/calibration extras with: pip install 'hybrid-ptq[gpu]'",
+            file=sys.stderr,
+        )
+        return 2
+    except (ValueError, KeyError, OSError, OverflowError, RuntimeError, AssertionError) as exc:
         msg = exc.args[0] if exc.args else str(exc)
         print(f"error: {msg}", file=sys.stderr)
         return 2

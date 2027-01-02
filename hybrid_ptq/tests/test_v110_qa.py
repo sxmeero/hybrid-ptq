@@ -316,7 +316,11 @@ class TestFourStageProfilerAndCLI(unittest.TestCase):
             "raise SystemExit(0 if (rc == 0 and not bad) else 1)"
         )
         proc = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, check=False
+            [sys.executable, "-c", code],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
         )
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
 

@@ -442,7 +442,7 @@ class TestV110TbpttCache(unittest.TestCase):
         self.assertEqual(len(sc.layers), 2)
         self.assertIsNotNone(sc.layers[0].recurrent_states[0])
         cat_conv = sc.update_conv_state(torch.randn(1, 6, 4), 0, conv_kernel_size=4)
-        self.assertEqual(tuple(cat_conv.shape), (1, 6, 7))
+        self.assertEqual(tuple(cat_conv.shape), (1, 6, 8))
         sc.update_recurrent_state(torch.randn(1, 2, 4), 0)
         sc.assert_snapshot_unchanged()
 

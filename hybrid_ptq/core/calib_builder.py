@@ -414,6 +414,95 @@ def _split_stats(split_docs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _pack_short_docs_for_long_budget(
+    docs: list[dict[str, Any]],
+    *,
+    min_long_fraction: float,
+    long_token_threshold: int,
+    n_needed_docs: int,
+    max_packed_tokens: int = 4096,
+) -> list[dict[str, Any]]:
+    """Pack consecutive short documents from the same domain when public sources lack long docs."""
+    if min_long_fraction <= 0.0 or not docs:
+        return docs
+    long_docs = [d for d in docs if len(d["input_ids"]) >= long_token_threshold]
+    short_docs = [d for d in docs if len(d["input_ids"]) < long_token_threshold]
+    target_long = max(1, math.ceil(float(n_needed_docs) * float(min_long_fraction)))
+    if len(long_docs) >= target_long or not short_docs:
+        return docs
+
+    by_dom: dict[str, list[dict[str, Any]]] = {}
+    for d in short_docs:
+        by_dom.setdefault(str(d.get("domain", "default")), []).append(d)
+
+    packed_long: list[dict[str, Any]] = []
+    remaining_short: list[dict[str, Any]] = []
+    target_pack_len = min(max(long_token_threshold + 128, long_token_threshold), max_packed_tokens)
+    dom_order = sorted(by_dom)
+    still_needed = target_long - len(long_docs)
+
+    for dom in dom_order:
+        items = by_dom[dom]
+        buf_ids: list[int] = []
+        buf_sources: list[str] = []
+        buf_idx = 0
+        for d in items:
+            if len(packed_long) >= still_needed and not buf_ids:
+                remaining_short.append(d)
+                continue
+            ids = list(d["input_ids"])
+            if buf_ids and len(buf_ids) + len(ids) > max_packed_tokens:
+                if len(buf_ids) >= long_token_threshold:
+                    packed_long.append(
+                        {
+                            "input_ids": buf_ids,
+                            "domain": dom,
+                            "source": buf_sources[0] if buf_sources else dom,
+                            "doc_id": f"packed:{dom}:{buf_idx}",
+                        }
+                    )
+                    buf_idx += 1
+                    buf_ids = []
+                    buf_sources = []
+                    if len(packed_long) >= still_needed:
+                        remaining_short.append(d)
+                        continue
+            buf_ids.extend(ids)
+            buf_sources.append(str(d.get("source", dom)))
+            if len(buf_ids) >= target_pack_len:
+                packed_long.append(
+                    {
+                        "input_ids": buf_ids[:max_packed_tokens],
+                        "domain": dom,
+                        "source": buf_sources[0] if buf_sources else dom,
+                        "doc_id": f"packed:{dom}:{buf_idx}",
+                    }
+                )
+                buf_idx += 1
+                buf_ids = []
+                buf_sources = []
+        if buf_ids:
+            if len(buf_ids) >= long_token_threshold:
+                packed_long.append(
+                    {
+                        "input_ids": buf_ids[:max_packed_tokens],
+                        "domain": dom,
+                        "source": buf_sources[0] if buf_sources else dom,
+                        "doc_id": f"packed:{dom}:{buf_idx}",
+                    }
+                )
+            else:
+                remaining_short.append(
+                    {
+                        "input_ids": buf_ids,
+                        "domain": dom,
+                        "source": buf_sources[0] if buf_sources else dom,
+                    }
+                )
+
+    return long_docs + packed_long + remaining_short
+
+
 def build_calib_splits(
     out_dir: str | Path,
     *,
@@ -458,6 +547,14 @@ def build_calib_splits(
         tokenizer_name_or_path=tokenizer_name_or_path,
         trust_remote_code=trust_remote_code,
     )
+    if sources and not docs and not local_corpora:
+        tokenized = _pack_short_docs_for_long_budget(
+            tokenized,
+            min_long_fraction=min_long_fraction,
+            long_token_threshold=long_token_threshold,
+            n_needed_docs=int(n_train) + int(n_selection) + int(n_lockbox),
+            max_packed_tokens=max(int(cal_col_4k), int(long_token_threshold) + 256),
+        )
     # Count unique hashes before splitting so manifest records exact deduplication stats.
     n_unique_docs = len({_doc_hash(d) for d in tokenized})
     splits = assign_disjoint_splits(

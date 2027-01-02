@@ -579,7 +579,7 @@ def _combine_group_unit(
 
 
 def _group_tensors(layer: LayerSpec):
-    """Group atomic SuperTensorGroups first, then merge identical option signatures."""
+    """Group atomic SuperTensorGroups first, then couple MoE gate/up and merge identical signatures."""
     grouped_members: dict[str, list[TensorSpec]] = {}
     ungrouped: list[TensorSpec] = []
     for t in layer.tensors:
@@ -589,10 +589,14 @@ def _group_tensors(layer: LayerSpec):
             ungrouped.append(t)
 
     units: list[tuple[tuple[TensorSpec, ...], list[TensorOption]]] = []
+    singleton_moe: list[TensorSpec] = []
     for gid, members in grouped_members.items():
-        units.append(_combine_group_unit(members, gid))
-    if ungrouped:
-        units.extend(_couple_moe_expert_gate_up(ungrouped))
+        if len(members) == 1 and members[0].role == "moe_expert":
+            singleton_moe.append(members[0])
+        else:
+            units.append(_combine_group_unit(members, gid))
+    if singleton_moe or ungrouped:
+        units.extend(_couple_moe_expert_gate_up(singleton_moe + ungrouped))
 
     groups = []
     seen: dict[tuple, int] = {}
@@ -1706,6 +1710,8 @@ def _audit_super_tensors(super_groups, choices: dict[str, float]) -> dict:
     groups_by_layer: dict[int | None, int] = {}
     moe_gu_by_layer: dict[int | None, set[float]] = {}
     moe_down_by_layer: dict[int | None, set[float]] = {}
+    moe_expert_gates: dict[str, float] = {}
+    moe_expert_ups: dict[str, float] = {}
     gate_up_mismatches = 0
     kv_mismatches = 0
     ple_kv_mismatches = 0
@@ -1716,8 +1722,12 @@ def _audit_super_tensors(super_groups, choices: dict[str, float]) -> dict:
             for m in g.members:
                 if m not in choices:
                     continue
-                if m.endswith((".gate_proj", ".up_proj")):
+                if m.endswith(".gate_proj"):
                     moe_gu_by_layer.setdefault(g.layer, set()).add(float(choices[m]))
+                    moe_expert_gates[m[: -len(".gate_proj")]] = float(choices[m])
+                elif m.endswith(".up_proj"):
+                    moe_gu_by_layer.setdefault(g.layer, set()).add(float(choices[m]))
+                    moe_expert_ups[m[: -len(".up_proj")]] = float(choices[m])
                 elif m.endswith(".down_proj"):
                     moe_down_by_layer.setdefault(g.layer, set()).add(float(choices[m]))
         if g.tie_reason in ("moe_uniform_gate_up", "moe_shared_gate_up", "dense_mlp_gate_up"):
@@ -1729,6 +1739,14 @@ def _audit_super_tensors(super_groups, choices: dict[str, float]) -> dict:
         elif g.tie_reason == "ple_kv_pair":
             if len(set(vals)) > 1:
                 ple_kv_mismatches += 1
+    # Also audit same-expert gate_proj != up_proj independently of tie_reason (covers non-uniform priors).
+    per_expert_gu_mismatches = sum(
+        1
+        for stem in set(moe_expert_gates) & set(moe_expert_ups)
+        if abs(moe_expert_gates[stem] - moe_expert_ups[stem]) > 1e-9
+    )
+    if gate_up_mismatches == 0 and per_expert_gu_mismatches > 0:
+        gate_up_mismatches = per_expert_gu_mismatches
     mixed_moe_layers = sum(
         1
         for li in set(moe_gu_by_layer) | set(moe_down_by_layer)
@@ -1855,6 +1873,26 @@ def compile_allocation(
     trunk_overhead, head_overhead, nonquant_guard_bytes, analytic_overhead = (
         compute_fixed_overhead_and_guards(spec, prior)
     )
+    # Automatically unlock allowed_bits_trunk_upgrade when resident_budget_gb exceeds the max
+    # footprint achievable under allowed_bits_mid (so direct API callers match CLI behavior).
+    eff_allowed_bits_trunk = allowed_bits_trunk
+    if eff_allowed_bits_trunk is None and prior.get("allowed_bits_trunk_upgrade"):
+        mid_bits = prior.get("allowed_bits_mid") or prior.get("allowed_bits", ALLOWED_BITRATES)
+        max_mid = max(float(x) for x in mid_bits)
+        trunk_params_check = sum(t.params for t in spec.trunk())
+        hb_check = head_floor if is_head_auto else float(head_target)
+        head_bytes_check = int(round(head.params * hb_check / 8.0)) if head is not None else 0
+        max_default_gb = (
+            trunk_params_check * max_mid / 8.0
+            + head_bytes_check
+            + trunk_overhead
+            + head_overhead
+            + nonquant_guard_bytes
+        ) / 1e9
+        if rb_gb > max_default_gb + 1e-6:
+            eff_allowed_bits_trunk = prior.get("allowed_bits_trunk_upgrade") or prior.get(
+                "allowed_bits", ALLOWED_BITRATES
+            )
     resolved_adapter = _resolve_adapter_for_spec(spec, adapter)
     super_groups = resolved_adapter.super_tensor_groups(spec, prior)
 
@@ -1864,7 +1902,7 @@ def compile_allocation(
         super_groups,
         proxy_errors,
         resolved_adapter,
-        allowed_bits_trunk,
+        eff_allowed_bits_trunk,
         head_target,
         allow_below_floor,
         sensitivity,

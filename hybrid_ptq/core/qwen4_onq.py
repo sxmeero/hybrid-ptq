@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import os
 import subprocess
 import sys
@@ -23,9 +24,14 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover - minimal CPU wheel install without torch
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
 
 from . import calibrate, export_stock, fp32_state, moe_autograd, onq_trainer, tbptt_cache
 from .atomic_io import atomic_torch_save, atomic_write_text, safe_rmtree
@@ -37,6 +43,9 @@ from .onq_trainer import (
     EXL3UnitLayer,
     RecoverConfig,
     _check_teacher_vocab_alignment,
+    _extract_out_cache,
+    _model_cache_kwargs,
+    _no_grad,
     apply_dense_anchor_l2,
     apply_params,
     chunked_lm_head_dynamic_kl,
@@ -49,6 +58,8 @@ from .onq_trainer import (
     slice_segments,
     snapshot_params,
 )
+
+_NNModule = nn.Module if nn is not None else object
 
 NGRAM_KEY = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
 NGRAM_EOS = 248044
@@ -69,7 +80,7 @@ def hf_to_exl3_key(hf_name: str) -> str:
 # ---------------------------------------------------------------------------------------------
 
 
-class TrainableRMSNormQ4(nn.Module):
+class TrainableRMSNormQ4(_NNModule):
     """Qwen4 RMSNorm: y = norm(x) * (1 + weight), optional grouped hyper-connection norm."""
 
     def __init__(self, eps: float, weight: torch.Tensor, group_size: int | None = None):
@@ -90,7 +101,7 @@ class TrainableRMSNormQ4(nn.Module):
         return y.type_as(x)
 
 
-class TrainableRMSNormGatedQ4(nn.Module):
+class TrainableRMSNormGatedQ4(_NNModule):
     """Qwen4 GDN gated RMSNorm with configurable gate activation (full FP32 multiply)."""
 
     def __init__(self, eps: float, weight: torch.Tensor, activation: str = "silu"):
@@ -150,7 +161,7 @@ class Qwen4RoutedExpertsEXL3(moe_autograd.RoutedMoEEXL3Bank):
         )
 
 
-class Qwen4NgramEmbeddingEXL3(nn.Module):
+class Qwen4NgramEmbeddingEXL3(_NNModule):
     """HF Qwen4 PLE n-gram lookup backed by the prepared 8-bit ExLlamaV3 sidecar."""
 
     def __init__(
@@ -578,10 +589,52 @@ def hidden_from_ids_qwen4(
     device: str = "cuda:0",
     *,
     prefix_ids: torch.Tensor | None = None,
+    eval_chunk_len: int | None = None,
 ) -> torch.Tensor:
     if ids.dim() == 2:
         ids = ids[0]
     emb = student.model.embed_tokens
+    seq_t = int(ids.numel())
+    if (
+        eval_chunk_len is not None
+        and int(eval_chunk_len) > 0
+        and seq_t > int(eval_chunk_len)
+        and prefix_ids is None
+        and not torch.is_grad_enabled()
+    ):
+        cl = int(eval_chunk_len)
+        ple_ctx, ple_eos = _resolve_student_ple_meta(student)
+        past_kv = None
+        chunks_out: list[torch.Tensor] = []
+        full_ids = ids.reshape(1, -1)
+        for s in range(0, seq_t, cl):
+            e = min(s + cl, seq_t)
+            c_ids = ids[s:e]
+            c_ids_dev = c_ids.to(device).unsqueeze(0)
+            x = F.embedding(c_ids.to(emb.weight.device), emb.weight)
+            x = x.to(device=device, dtype=torch.float16).unsqueeze(0)
+            cache_pos = torch.arange(s, e, dtype=torch.long, device=device)
+            ple_pref = tbptt_cache.extract_ple_history(
+                full_ids, chunk_start=s, context_len=ple_ctx, eos_token_id=ple_eos
+            )
+            _set_student_ple_prefix(student, ple_pref)
+            try:
+                out = student.model(
+                    inputs_embeds=x,
+                    ple_input_ids=c_ids_dev,
+                    **_model_cache_kwargs(student.model, past_kv),
+                    cache_position=cache_pos,
+                    use_cache=True,
+                )
+            finally:
+                _set_student_ple_prefix(student, None)
+            past_kv = _extract_out_cache(out)
+            if past_kv is not None:
+                fp32_state.cast_recurrent_to_fp32(past_kv)
+            chunks_out.append(out.last_hidden_state[0])
+            del x, c_ids_dev, out
+        del past_kv
+        return torch.cat(chunks_out, dim=0)
     x = F.embedding(ids.to(emb.weight.device), emb.weight)
     x = x.to(device=device, dtype=torch.float16).unsqueeze(0)
     ids_dev = ids.to(device).unsqueeze(0)
@@ -629,7 +682,7 @@ def plan_qwen4_tbptt_chunks(
     return chunks
 
 
-@torch.no_grad()
+@_no_grad
 def eval_docs_qwen4(
     student,
     exl3_modules,
@@ -638,13 +691,14 @@ def eval_docs_qwen4(
     chunk_size=256,
     valid_vocab: int | None = None,
     long_token_threshold: int = 2051,
+    eval_chunk_len: int | None = None,
 ) -> tuple[list[dict], float]:
     lm_head = exl3_modules["lm_head"]
     was_training = student.training
     student.eval()
 
     def hidden_fn(ids):
-        return hidden_from_ids_qwen4(student, ids, device=device)
+        return hidden_from_ids_qwen4(student, ids, device=device, eval_chunk_len=eval_chunk_len)
 
     def project_fn(h_chunk):
         h_scaled = h_chunk * lm_head.suh_mult.to(h_chunk.dtype)
@@ -667,7 +721,7 @@ def eval_docs_qwen4(
             torch.cuda.empty_cache()
 
 
-@torch.no_grad()
+@_no_grad
 def eval_student_qwen4(
     student,
     exl3_modules,
@@ -675,13 +729,14 @@ def eval_student_qwen4(
     device="cuda:0",
     chunk_size=256,
     valid_vocab: int | None = None,
+    eval_chunk_len: int | None = None,
 ):
     lm_head = exl3_modules["lm_head"]
     was_training = student.training
     student.eval()
 
     def hidden_fn(ids):
-        return hidden_from_ids_qwen4(student, ids, device=device)
+        return hidden_from_ids_qwen4(student, ids, device=device, eval_chunk_len=eval_chunk_len)
 
     def project_fn(h_chunk):
         h_scaled = h_chunk * lm_head.suh_mult.to(h_chunk.dtype)
@@ -724,6 +779,7 @@ def _train_segment_qwen4(
     total_masked_tokens: int | None = None,
     expert_opts=(),
     step_hits: list[torch.Tensor] | None = None,
+    enable_tbptt: bool | None = None,
 ) -> dict:
     """Run one Qwen4 segment (single-chunk or 5-state chunked TBPTT) and accumulate grads."""
     ids, idx, logp, tail, gm = (
@@ -743,7 +799,10 @@ def _train_segment_qwen4(
         eff_prefix = (max(0, seq_t - 1) // ratio) * ratio
     else:
         eff_prefix = int(prefix_no_grad_len)
-    if eff_prefix == 0 and seq_t <= int(chunk_len):
+    use_single_chunk = (enable_tbptt is False and eff_prefix == 0) or (
+        eff_prefix == 0 and seq_t <= int(chunk_len)
+    )
+    if use_single_chunk:
         if int(gm.bool().sum().item()) == 0:
             raise ValueError("segment has 0 masked tokens after truncation")
         hidden = hidden_from_ids_qwen4(student, ids.to(device), device=device)
@@ -816,11 +875,11 @@ def _train_segment_qwen4(
                         out = student.model(
                             inputs_embeds=x,
                             ple_input_ids=c_ids_dev,
-                            past_key_values=past_kv,
+                            **_model_cache_kwargs(student.model, past_kv),
                             cache_position=cache_pos,
                             use_cache=True,
                         )
-                        past_kv = getattr(out, "past_key_values", None)
+                        past_kv = _extract_out_cache(out)
                         if past_kv is not None:
                             fp32_state.cast_recurrent_to_fp32(past_kv)
                             snapshot = tbptt_cache.snapshot_from_hf_cache(
@@ -846,12 +905,13 @@ def _train_segment_qwen4(
                     snapshot.clone_detached(),
                     chunk_len=e - s,
                     enforce_qsa_alignment=True,
+                    allow_unaligned_final_chunk=(e >= seq_t),
                 )
             with tbptt_cache.allow_snapshot_cache_with_checkpointing(student):
                 out = student.model(
                     inputs_embeds=x,
                     ple_input_ids=c_ids_dev,
-                    past_key_values=chunk_cache,
+                    **_model_cache_kwargs(student.model, chunk_cache),
                     cache_position=cache_pos,
                     use_cache=False,
                 )
@@ -893,11 +953,11 @@ def _train_segment_qwen4(
                         out_ng = student.model(
                             inputs_embeds=x_ng,
                             ple_input_ids=c_ids_dev,
-                            past_key_values=past_kv,
+                            **_model_cache_kwargs(student.model, past_kv),
                             cache_position=cache_pos,
                             use_cache=True,
                         )
-                        past_kv = getattr(out_ng, "past_key_values", None)
+                        past_kv = _extract_out_cache(out_ng)
                         if past_kv is not None:
                             fp32_state.cast_recurrent_to_fp32(past_kv)
                             snapshot = tbptt_cache.snapshot_from_hf_cache(
@@ -1023,7 +1083,11 @@ def train_student_qwen4(
             )
             step_cap = min(int(cfg.seq_cap), int(sched["seq_len"]))
             step_chunk = int(sched["chunk_len"])
-            step_prefix = int(sched["prefix_no_grad_len"])
+            raw_prefix = int(sched["prefix_no_grad_len"])
+            if step_cap <= step_chunk:
+                step_prefix = 0
+            else:
+                step_prefix = (min(raw_prefix, max(0, step_cap - step_chunk)) // 4) * 4
         else:
             step_cap = int(cfg.seq_cap)
             step_chunk = int(cfg.chunk_len)
@@ -1058,6 +1122,7 @@ def train_student_qwen4(
                 total_masked_tokens=step_total_masked,
                 expert_opts=expert_opts,
                 step_hits=step_hits,
+                enable_tbptt=bool(cfg.enable_tbptt),
             )
             cnt_i = int(metrics["count"])
             step_loss_num += float(metrics["loss_mean"]) * cnt_i
@@ -1270,6 +1335,14 @@ def parity_check_student_qwen4(
             )
             del h, x, y, yf, ref, ref_m, yf_m, diff, lpr, lpy
     student.train(was_training)
+    for name, val, lo, hi in (
+        ("min_top1", min_top1, 0.0, 1.0),
+        ("max_abs_tol", max_abs_tol, 0.0, None),
+        ("max_logp_mae", max_logp_mae, 0.0, None),
+    ):
+        fv = float(val)
+        if not math.isfinite(fv) or fv < lo or (hi is not None and fv > hi):
+            raise ValueError(f"parity threshold {name} must be finite in [{lo}, {hi}], got {val!r}")
     res = {
         "positions": int(positions),
         "top1_agree": float(top_agree / max(positions, 1)),
@@ -1312,7 +1385,12 @@ def _truncate_eval_segments(eval_segs, seq_cap: int):
                 s[k] = s[k][:seq_cap]
             s["gen_mask"] = s["gen_mask"].clone()
             s["gen_mask"][-1] = False
-        out.append(s)
+        if int(s["gen_mask"].bool().sum().item()) > 0:
+            out.append(s)
+    if not out:
+        raise ValueError(
+            f"all eval segments have 0 masked tokens after truncating to seq_cap={seq_cap}"
+        )
     return out
 
 
@@ -1365,10 +1443,12 @@ def run_recovery_qwen4(args) -> dict:
         valid_vocab = train_payload["valid_vocab"]
     else:
         valid_vocab = None
-    _check_teacher_vocab_alignment(train_payload, valid_vocab, "calib_train")
-    _check_teacher_vocab_alignment(eval_payload, valid_vocab, "calib_eval")
+    _check_teacher_vocab_alignment(train_payload, valid_vocab, "calib_train", raw_padded=raw_padded)
+    _check_teacher_vocab_alignment(eval_payload, valid_vocab, "calib_eval", raw_padded=raw_padded)
     if lockbox_payload is not None:
-        _check_teacher_vocab_alignment(lockbox_payload, valid_vocab, "calib_lockbox")
+        _check_teacher_vocab_alignment(
+            lockbox_payload, valid_vocab, "calib_lockbox", raw_padded=raw_padded
+        )
     train_segs = slice_segments(train_payload)
     eval_segs = slice_segments(eval_payload)
     lockbox_segs = slice_segments(lockbox_payload) if lockbox_payload is not None else None
@@ -1380,7 +1460,9 @@ def run_recovery_qwen4(args) -> dict:
         if not os.path.exists(args.rollout_targets):
             raise FileNotFoundError(f"rollout targets file not found: {args.rollout_targets}")
         rollout_payload = torch.load(args.rollout_targets, map_location="cpu", weights_only=True)
-        _check_teacher_vocab_alignment(rollout_payload, valid_vocab, "rollout_targets")
+        _check_teacher_vocab_alignment(
+            rollout_payload, valid_vocab, "rollout_targets", raw_padded=raw_padded
+        )
         rollout_segs = slice_segments(rollout_payload)
         train_segs = train_segs + rollout_segs
     log(
@@ -1487,6 +1569,7 @@ def run_recovery_qwen4(args) -> dict:
     )
     orig_params = snapshot_params(exl3_modules, norm_modules)
 
+    eval_chunk_len = int(cfg.chunk_len) if int(cfg.seq_cap) > int(cfg.chunk_len) else None
     t0 = time.time()
     before = None
     selection_before_docs = None
@@ -1501,6 +1584,7 @@ def run_recovery_qwen4(args) -> dict:
             device=device,
             chunk_size=args.lm_head_chunk,
             valid_vocab=valid_vocab,
+            eval_chunk_len=eval_chunk_len,
         )
         p = before["pooled"]
         log(
@@ -1521,6 +1605,7 @@ def run_recovery_qwen4(args) -> dict:
                 device=device,
                 chunk_size=args.lm_head_chunk,
                 valid_vocab=valid_vocab,
+                eval_chunk_len=eval_chunk_len,
             )
             lockbox_before_docs, lockbox_before_p999 = eval_docs_qwen4(
                 student,
@@ -1529,6 +1614,7 @@ def run_recovery_qwen4(args) -> dict:
                 device=device,
                 chunk_size=args.lm_head_chunk,
                 valid_vocab=valid_vocab,
+                eval_chunk_len=eval_chunk_len,
             )
             atomic_write_text(
                 Path(args.work_dir, "lockbox_before_eval.json"),
@@ -1549,6 +1635,7 @@ def run_recovery_qwen4(args) -> dict:
             device=device,
             chunk_size=args.lm_head_chunk,
             valid_vocab=valid_vocab,
+            eval_chunk_len=eval_chunk_len,
         )
 
     history, mid_evals, saved_mid_steps = train_student_qwen4(
@@ -1592,6 +1679,7 @@ def run_recovery_qwen4(args) -> dict:
                 device=device,
                 chunk_size=args.lm_head_chunk,
                 valid_vocab=valid_vocab,
+                eval_chunk_len=eval_chunk_len,
             )
 
         def apply_fn(params):
@@ -1643,6 +1731,7 @@ def run_recovery_qwen4(args) -> dict:
                     device=device,
                     chunk_size=args.lm_head_chunk,
                     valid_vocab=valid_vocab,
+                    eval_chunk_len=eval_chunk_len,
                 )
                 selection_candidates.append(
                     {
@@ -1667,6 +1756,7 @@ def run_recovery_qwen4(args) -> dict:
                     device=device,
                     chunk_size=args.lm_head_chunk,
                     valid_vocab=valid_vocab,
+                    eval_chunk_len=eval_chunk_len,
                 )
 
             lb_sel = accept_gate.select_winner_then_lockbox(
@@ -1680,6 +1770,10 @@ def run_recovery_qwen4(args) -> dict:
                     "seed": int(args.seed),
                     "min_rel_drop": lockbox_min_rel_drop,
                     "max_p999_rel_change": float(args.p99_9_tol),
+                    "max_domain_point_reg": (
+                        0.0 if args.require_all_domains_drop else float(args.domain_regression_tol)
+                    ),
+                    "require_all_domains_drop": bool(args.require_all_domains_drop),
                 },
                 max_finalists=1,
             )
@@ -1687,7 +1781,8 @@ def run_recovery_qwen4(args) -> dict:
             winner = selection_candidates[win_idx]
             lb_gate = lb_sel["lockbox_gate"]
             gate_res = dict(winner["selection_gate"])
-            gate_res["passed"] = bool(lb_sel["passed"])
+            combined_passed = bool(winner["selection_gate"].get("passed") and lb_sel["passed"])
+            gate_res["passed"] = combined_passed
             gate_res["gate_mode"] = "lockbox_v2"
             gate_res["lockbox_gate"] = lb_gate
             gate_res["lockbox_selection"] = lb_sel
@@ -1696,16 +1791,22 @@ def run_recovery_qwen4(args) -> dict:
             selected_params = winner["params"]
             after = winner["after"]
             alpha_evaluations = winner["evaluations"]
-            if lb_sel["passed"]:
+            if combined_passed:
                 apply_fn(selected_params)
             else:
                 apply_fn(orig_params)
-            log(
-                f"lockbox gate v2 passed={gate_res['passed']} checkpoint={winner['checkpoint']} "
-                f"alpha={winner['alpha']} pooled_rel_drop={lb_gate['bootstrap']['pooled']['rel_drop']:+.4f} "
-                f"upper_ci={lb_gate['bootstrap']['pooled']['upper_ci']:+.4f} "
-                f"p99.9_rel={lb_gate['p99_9_rel_change']:+.4f}"
-            )
+            if lb_gate is not None:
+                log(
+                    f"lockbox gate v2 passed={gate_res['passed']} checkpoint={winner['checkpoint']} "
+                    f"alpha={winner['alpha']} pooled_rel_drop={lb_gate['bootstrap']['pooled']['rel_drop']:+.4f} "
+                    f"upper_ci={lb_gate['bootstrap']['pooled']['upper_ci']:+.4f} "
+                    f"p99.9_rel={lb_gate['p99_9_rel_change']:+.4f}"
+                )
+            else:
+                log(
+                    f"lockbox gate v2 passed=False reason={lb_sel.get('reason')} "
+                    f"checkpoint={winner['checkpoint']} alpha={winner['alpha']}"
+                )
             atomic_torch_save(
                 {**selected_params, "alpha": winner["alpha"]},
                 os.path.join(args.work_dir, "trained_params_selected.pt"),
@@ -1783,7 +1884,7 @@ def run_recovery_qwen4(args) -> dict:
                 f"stock load verify ok: forward_ok={ver.get('forward_ok')} "
                 f"recurrent={ver.get('recurrent_dtype')} layers={ver.get('recurrent_state_layers')}"
             )
-        except (OSError, RuntimeError, ValueError, KeyError, ImportError) as e:
+        except (OSError, RuntimeError, ValueError, KeyError, ImportError, AssertionError) as e:
             log(f"ERROR: export/verify failed: {e}")
             gate_res["stock_load_verify"] = {"error": str(e)}
             gate_res["passed"] = False

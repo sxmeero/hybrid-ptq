@@ -12,12 +12,10 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import time
 from collections import defaultdict
-
-import torch
-import torch.nn.functional as F
 
 from .atomic_io import atomic_torch_save
 from .kld_utils import mask_padded_vocab
@@ -80,6 +78,9 @@ def build_targets(
     device: int = 0,
     valid_vocab: int | None = None,
 ) -> dict:
+    import torch
+    import torch.nn.functional as F
+
     t0 = time.time()
     payload = torch.load(in_pt, map_location="cpu", weights_only=True)
     sel = select_segments(payload, max_tokens=max_tokens, max_segments=max_segments)
@@ -87,6 +88,7 @@ def build_targets(
         raise RuntimeError(f"no segments selected from {in_pt}")
     ids = payload["input_ids"].long()
     gen_mask = payload["gen_mask"].to(torch.uint8)
+    src_doc_ids = payload.get("doc_ids")
     offs = []
     o = 0
     for L in payload["seg_lens"]:
@@ -96,14 +98,25 @@ def build_targets(
     seg_lens = []
     seg_domains = []
     seg_sources = []
+    doc_ids = []
+    content_hashes = []
     masks = []
     for i in sel:
         a = offs[i]
         b = a + int(payload["seg_lens"][i])
-        rows.append(ids[a:b].contiguous())
+        row_ids = ids[a:b].contiguous()
+        rows.append(row_ids)
         seg_lens.append(int(b - a))
-        seg_domains.append(payload["seg_domains"][i])
-        seg_sources.append(payload["seg_sources"][i])
+        dom = payload["seg_domains"][i]
+        src = payload["seg_sources"][i]
+        seg_domains.append(dom)
+        seg_sources.append(src)
+        h = hashlib.sha256(row_ids.to(torch.int64).cpu().numpy().tobytes()).hexdigest()
+        content_hashes.append(h)
+        if src_doc_ids is not None and i < len(src_doc_ids) and src_doc_ids[i] is not None:
+            doc_ids.append(str(src_doc_ids[i]))
+        else:
+            doc_ids.append(f"{dom}:{src}:sha256:{h[:16]}")
         masks.append(gen_mask[a:b].clone())
     total_tokens = sum(seg_lens)
     log(
@@ -152,6 +165,8 @@ def build_targets(
         "seg_lens": seg_lens,
         "seg_domains": seg_domains,
         "seg_sources": seg_sources,
+        "doc_ids": doc_ids,
+        "content_hashes": content_hashes,
         "topk": int(topk),
         "valid_vocab": valid_vocab,
         "teacher": "qwen4_clean_unquantized_stream",
