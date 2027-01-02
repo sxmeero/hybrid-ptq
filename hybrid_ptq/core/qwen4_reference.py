@@ -71,26 +71,28 @@ def stream_final_hidden(
             if defer:
                 config.stc.begin_deferred_load()
             try:
-                module.load(
-                    torch.device("cpu")
-                    if module.caps.get("prefer_cpu")
-                    else torch.device(f"cuda:{device}")
-                )
+                with torch.inference_mode():
+                    module.load(
+                        torch.device("cpu")
+                        if module.caps.get("prefer_cpu")
+                        else torch.device(f"cuda:{device}")
+                    )
             finally:
                 if defer:
                     config.stc.end_deferred_load()
             try:
-                for ri in range(len(state)):
-                    params = {
-                        "attn_mode": "flash_attn_nc",
-                        "input_ids": original_ids[ri],
-                        "quant_preserve": dict(preserve[ri]),
-                    }
-                    x = module.prepare_for_device(state[ri], params)
-                    y = module.forward(x, params)
-                    state[ri] = y.detach().cpu()
-                    preserve[ri] = params.get("quant_preserve", preserve[ri])
-                    del y, x
+                with torch.inference_mode():
+                    for ri in range(len(state)):
+                        params = {
+                            "attn_mode": "flash_attn_nc",
+                            "input_ids": original_ids[ri],
+                            "quant_preserve": dict(preserve[ri]),
+                        }
+                        x = module.prepare_for_device(state[ri], params)
+                        y = module.forward(x, params)
+                        state[ri] = y.detach().cpu()
+                        preserve[ri] = params.get("quant_preserve", preserve[ri])
+                        del y, x
             finally:
                 module.unload()
                 config.stc.close()
