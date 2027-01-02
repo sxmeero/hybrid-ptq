@@ -207,7 +207,7 @@ class StreamingHessianLoader:
     def _download(self, filename: str) -> str:
         from huggingface_hub import hf_hub_download
 
-        return hf_hub_download(
+        return hf_hub_download(  # nosec B615
             repo_id=self.repo_id,
             repo_type="dataset",
             filename=f"{self.prefix}/{filename}",

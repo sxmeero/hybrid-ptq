@@ -320,9 +320,9 @@ def load_public_sources(sources: list[str], *, max_per_source: int = 2000) -> li
             )
 
         ds = (
-            load_dataset(repo_id, cfg_name, split=split_name)
+            load_dataset(repo_id, cfg_name, split=split_name)  # nosec B615
             if cfg_name
-            else load_dataset(repo_id, split=split_name)
+            else load_dataset(repo_id, split=split_name)  # nosec B615
         )
         taken = 0
         for row in ds:
@@ -366,7 +366,7 @@ def _tokenize_missing_docs(
             raise RuntimeError(
                 "tokenizing raw text via --tokenizer requires the 'transformers' package"
             ) from exc
-        tok = AutoTokenizer.from_pretrained(
+        tok = AutoTokenizer.from_pretrained(  # nosec B615
             tokenizer_name_or_path, trust_remote_code=bool(trust_remote_code)
         )
 

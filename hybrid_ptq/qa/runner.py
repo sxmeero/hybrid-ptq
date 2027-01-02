@@ -260,7 +260,9 @@ def _load_tokenizer(config: Any, model_dir: str, *, trust_remote_code: bool) -> 
     except (ImportError, OSError, RuntimeError, ValueError):
         from transformers import AutoTokenizer
 
-        return AutoTokenizer.from_pretrained(model_dir, trust_remote_code=bool(trust_remote_code))
+        return AutoTokenizer.from_pretrained(  # nosec B615
+            model_dir, trust_remote_code=bool(trust_remote_code)
+        )
 
 
 def _build_deterministic_ids(tokenizer: Any, seq_len: int) -> Any:

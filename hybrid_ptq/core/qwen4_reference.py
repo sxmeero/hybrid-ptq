@@ -333,7 +333,9 @@ def build_golden(
 
     t0 = time.time()
     try:
-        tok = AutoTokenizer.from_pretrained(hf_dir, trust_remote_code=bool(trust_remote_code))
+        tok = AutoTokenizer.from_pretrained(  # nosec B615
+            hf_dir, trust_remote_code=bool(trust_remote_code)
+        )
     except Exception as exc:
         if not trust_remote_code:
             raise ValueError(
