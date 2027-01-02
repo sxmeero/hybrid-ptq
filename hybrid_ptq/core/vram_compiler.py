@@ -304,21 +304,75 @@ def _pareto_prune(states: dict[int, tuple[float, dict[str, float]]]):
     return out
 
 
-def _options_signature(t: TensorSpec):
-    return tuple((float(o.bits), int(o.data_bytes), round(float(o.cost), 15)) for o in t.options)
+def _options_signature(opts: list[TensorOption]):
+    return tuple((float(o.bits), int(o.data_bytes), round(float(o.cost), 15)) for o in opts)
+
+
+def _couple_moe_expert_gate_up(
+    tensors: list[TensorSpec],
+) -> list[tuple[tuple[TensorSpec, ...], list[TensorOption]]]:
+    """Surgically lock ``gate_proj == up_proj`` bitrate on routed ``moe_expert`` pairs (exllamav3#502).
+
+    Dense MLP layers (e.g. Qwen3.8-27B) are untouched so v1.0.x 27B recipes stay bit-identical.
+    """
+    moe_gates: dict[str, TensorSpec] = {}
+    moe_ups: dict[str, TensorSpec] = {}
+    for t in tensors:
+        if t.role != "moe_expert":
+            continue
+        if t.name.endswith(".gate_proj"):
+            moe_gates[t.name[: -len(".gate_proj")]] = t
+        elif t.name.endswith(".up_proj"):
+            moe_ups[t.name[: -len(".up_proj")]] = t
+
+    coupled_stems = set(moe_gates.keys()) & set(moe_ups.keys())
+    if not coupled_stems:
+        return [((t,), list(t.options)) for t in tensors]
+
+    emitted_stems: set[str] = set()
+    units: list[tuple[tuple[TensorSpec, ...], list[TensorOption]]] = []
+    for t in tensors:
+        if t.role == "moe_expert" and t.name.endswith((".gate_proj", ".up_proj")):
+            stem = t.name.rsplit(".", 1)[0]
+            if stem in coupled_stems:
+                if stem in emitted_stems:
+                    continue
+                emitted_stems.add(stem)
+                tg = moe_gates[stem]
+                tu = moe_ups[stem]
+                g_map = {float(o.bits): o for o in tg.options}
+                u_map = {float(o.bits): o for o in tu.options}
+                common = sorted(set(g_map.keys()) & set(u_map.keys()))
+                if not common:
+                    raise ValueError(
+                        f"moe_expert gate/up pair {stem!r} has no shared bitrate options"
+                    )
+                combined_opts = [
+                    TensorOption(
+                        bits=float(k),
+                        data_bytes=int(g_map[k].data_bytes) + int(u_map[k].data_bytes),
+                        cost=float(g_map[k].cost) + float(u_map[k].cost),
+                    )
+                    for k in common
+                ]
+                units.append(((tg, tu), combined_opts))
+                continue
+        units.append(((t,), list(t.options)))
+    return units
 
 
 def _group_tensors(layer: LayerSpec):
-    """Group tensors with identical option profiles (e.g. 256 identical routed experts)."""
+    """Group tensor units with identical option profiles (e.g. 256 identical routed experts)."""
+    units = _couple_moe_expert_gate_up(layer.tensors)
     groups = []
     seen: dict[tuple, int] = {}
-    for t in layer.tensors:
-        sig = _options_signature(t)
+    for unit_tensors, opts in units:
+        sig = (len(unit_tensors), _options_signature(opts))
         if sig in seen:
-            groups[seen[sig]][0].append(t)
+            groups[seen[sig]][0].append(unit_tensors)
         else:
             seen[sig] = len(groups)
-            groups.append(([t], list(t.options)))
+            groups.append(([unit_tensors], opts))
     return groups
 
 
@@ -372,6 +426,13 @@ def _group_frontier(tensors: list[TensorSpec], options):
 
 
 def _expand_layer_choices(groups, compact) -> dict[str, float]:
+    def _assign(item, bf: float, out: dict[str, float]) -> None:
+        if isinstance(item, tuple):
+            for t in item:
+                out[t.name] = bf
+        else:
+            out[item.name] = bf
+
     if isinstance(compact, tuple) and compact and compact[0] == "__convex__":
         _tag, init_bits, segments, target_si = compact
         bits_vec = list(init_bits)
@@ -381,17 +442,20 @@ def _expand_layer_choices(groups, compact) -> dict[str, float]:
         out: dict[str, float] = {}
         for (tensors, _opts), b in zip(groups, bits_vec, strict=False):
             bf = float(b)
-            for t in tensors:
-                out[t.name] = bf
+            for item in tensors:
+                _assign(item, bf, out)
         return out
     out: dict[str, float] = {}
     for (tensors, _opts), gch in zip(groups, compact, strict=False):
         idx = 0
         for bits, count in gch:
-            for t in tensors[idx : idx + int(count)]:
-                out[t.name] = float(bits)
+            for item in tensors[idx : idx + int(count)]:
+                _assign(item, float(bits), out)
             idx += int(count)
-        assert idx == len(tensors)
+        if idx != len(tensors):
+            raise ValueError(
+                f"internal DP choice expansion count mismatch: {idx} != {len(tensors)}"
+            )
     return out
 
 
@@ -617,11 +681,12 @@ def _resolve_allowed(
     head_target: float | None = None,
     trunk_allowed: list[float] | None = None,
     role: str | None = None,
+    allow_below_floor: bool = False,
 ) -> list[float]:
     if is_head:
         head_floor = float(prior.get("floors", {}).get("head_bits", 6.0))
         target = head_floor if head_target is None else float(head_target)
-        if target < head_floor - 1e-9:
+        if not allow_below_floor and target < head_floor - 1e-9:
             raise ValueError(f"head target {target} below floor {head_floor}")
         if target not in ALLOWED_BITRATES:
             raise ValueError(f"head target {target} not in allowed EXL3 bitrates")
@@ -662,6 +727,7 @@ def build_layers(
     adapter=None,
     allowed_bits_trunk: list[float] | None = None,
     head_bits: float | None = None,
+    allow_below_floor: bool = False,
 ) -> list[LayerSpec]:
     """Build layered DP specs from adapter ModelSpec + prior (+ optional measured proxy errors)."""
     floors = prior.get("floors", {})
@@ -779,8 +845,16 @@ def build_layers(
     head = spec.head()
     if head is not None:
         li = int(spec.n_layers)
-        allowed = _resolve_allowed(prior, li, False, True, head_target=head_target)
-        assert allowed[0] >= head_floor - 1e-9, "lm_head floor invariant violated"
+        allowed = _resolve_allowed(
+            prior,
+            li,
+            False,
+            True,
+            head_target=head_target,
+            allow_below_floor=allow_below_floor,
+        )
+        if not allow_below_floor and allowed[0] < head_floor - 1e-9:
+            raise ValueError(f"lm_head floor invariant violated: {allowed[0]} < {head_floor}")
         ti = _TensorLike(
             name=head.name, params=head.params, role="vocab_out", layer=None, depth_u=1.0
         )
@@ -825,61 +899,8 @@ class _TensorLike:
     depth_u: float
 
 
-def compile_allocation(
-    spec,
-    prior: dict,
-    resident_budget_gb: float = 8.44,
-    proxy_errors: dict[str, dict] | None = None,
-    adapter=None,
-    safety_margin_gb: float = 0.002,
-    allowed_bits_trunk: list[float] | None = None,
-    head_bits: float | None = None,
-    allow_partial_proxy: bool = False,
-) -> dict:
-    """Solve the global DP and return allocation dict + recipe YAML + floor checks."""
-    validate_prior(prior)
-    rb_gb = float(resident_budget_gb)
-    sm_gb = float(safety_margin_gb)
-    if not math.isfinite(rb_gb) or rb_gb <= 0.0:
-        raise ValueError(f"resident_budget_gb must be finite and > 0, got {resident_budget_gb!r}")
-    if not math.isfinite(sm_gb) or sm_gb < 0.0:
-        raise ValueError(f"safety_margin_gb must be finite and >= 0, got {safety_margin_gb!r}")
-    floors = prior.get("floors", {})
-    head_floor = float(floors.get("head_bits", 6.0))
-    head_target = head_floor if head_bits is None else float(head_bits)
-    embed_bits = float(floors.get("embed_bits", 16.0))
-    mtp_bits = float(floors.get("mtp_bits", 5.0))
-    vision_bits = float(floors.get("vision_bits", 6.0))
-    if not math.isfinite(head_floor) or head_floor < 6.0 - 1e-9:
-        raise ValueError(f"prior lm_head floor {head_floor} violates hard >=6-bit invariant")
-    if not math.isfinite(head_target) or head_target < head_floor - 1e-9:
-        raise ValueError(f"lm_head target {head_target} below prior floor {head_floor}")
-    if head_target not in ALLOWED_BITRATES:
-        raise ValueError(f"lm_head target {head_target} not in allowed EXL3 bitrates")
-    allowed_head = floors.get("allowed_bits_head") or prior.get("allowed_bits_head")
-    if allowed_head and float(head_target) not in {float(x) for x in allowed_head}:
-        raise ValueError(f"lm_head target {head_target} not in allowed head targets {allowed_head}")
-    if not math.isfinite(embed_bits) or abs(embed_bits - 16.0) > 1e-9:
-        raise ValueError(f"prior embed bits {embed_bits} violates host BF16 (-eb 16) invariant")
-    if not math.isfinite(mtp_bits) or mtp_bits < 5.0 - 1e-9:
-        raise ValueError(f"prior MTP floor {mtp_bits} violates hard >=5-bit invariant")
-    if not math.isfinite(vision_bits) or vision_bits <= 0.0:
-        raise ValueError(f"prior vision_bits must be finite and > 0, got {vision_bits!r}")
-    if proxy_errors is not None:
-        if not proxy_errors:
-            raise ValueError("proxy_errors is empty; pass proxy_errors=None to use prior only")
-        trunk_names = {t.name for t in spec.trunk()}
-        matched = len(trunk_names & set(proxy_errors.keys()))
-        if matched == 0:
-            raise ValueError(
-                f"proxy_errors matched 0/{len(trunk_names)} trunk tensors "
-                "(check key naming or adapter)"
-            )
-        if not allow_partial_proxy and matched < len(trunk_names):
-            raise ValueError(
-                f"proxy_errors matched only {matched}/{len(trunk_names)} trunk tensors; "
-                "pass allow_partial_proxy=True (--allow-partial-proxy) to allow fallback"
-            )
+def compute_fixed_overhead_and_guards(spec, prior: dict) -> tuple[int, int, int, bool]:
+    """Compute exact (trunk_overhead, head_overhead, nonquant_guard_bytes, analytic_overhead)."""
     bm = prior.get("byte_model", {})
     per_tensor_overhead = int(bm.get("overhead_per_tensor_bytes", 165193))
     analytic_overhead = str(bm.get("overhead_mode", "flat")) == "analytic_suh_svh"
@@ -909,6 +930,75 @@ def compile_allocation(
             if t.is_quantizable_linear:
                 continue
             nonquant_guard_bytes += t.guard_storage_bytes()
+    return trunk_overhead, head_overhead, nonquant_guard_bytes, analytic_overhead
+
+
+def compile_allocation(
+    spec,
+    prior: dict,
+    resident_budget_gb: float = 8.44,
+    proxy_errors: dict[str, dict] | None = None,
+    adapter=None,
+    safety_margin_gb: float = 0.002,
+    allowed_bits_trunk: list[float] | None = None,
+    head_bits: float | None = None,
+    allow_partial_proxy: bool = False,
+    allow_below_floor: bool = False,
+) -> dict:
+    """Solve the global DP and return allocation dict + recipe YAML + floor checks."""
+    validate_prior(prior)
+    rb_gb = float(resident_budget_gb)
+    sm_gb = float(safety_margin_gb)
+    if not math.isfinite(rb_gb) or rb_gb <= 0.0:
+        raise ValueError(f"resident_budget_gb must be finite and > 0, got {resident_budget_gb!r}")
+    if not math.isfinite(sm_gb) or sm_gb < 0.0:
+        raise ValueError(f"safety_margin_gb must be finite and >= 0, got {safety_margin_gb!r}")
+    floors = prior.get("floors", {})
+    head_floor = float(floors.get("head_bits", 6.0))
+    head_target = head_floor if head_bits is None else float(head_bits)
+    embed_bits = float(floors.get("embed_bits", 16.0))
+    mtp_bits = float(floors.get("mtp_bits", 5.0))
+    vision_bits = float(floors.get("vision_bits", 6.0))
+    if not math.isfinite(head_floor) or head_floor < 6.0 - 1e-9:
+        raise ValueError(f"prior lm_head floor {head_floor} violates hard >=6-bit invariant")
+    if not math.isfinite(head_target) or (
+        not allow_below_floor and head_target < head_floor - 1e-9
+    ):
+        raise ValueError(f"lm_head target {head_target} below prior floor {head_floor}")
+    if head_target not in ALLOWED_BITRATES:
+        raise ValueError(f"lm_head target {head_target} not in allowed EXL3 bitrates")
+    allowed_head = floors.get("allowed_bits_head") or prior.get("allowed_bits_head")
+    if (
+        not allow_below_floor
+        and allowed_head
+        and float(head_target) not in {float(x) for x in allowed_head}
+    ):
+        raise ValueError(f"lm_head target {head_target} not in allowed head targets {allowed_head}")
+    if not math.isfinite(embed_bits) or abs(embed_bits - 16.0) > 1e-9:
+        raise ValueError(f"prior embed bits {embed_bits} violates host BF16 (-eb 16) invariant")
+    if not math.isfinite(mtp_bits) or mtp_bits < 5.0 - 1e-9:
+        raise ValueError(f"prior MTP floor {mtp_bits} violates hard >=5-bit invariant")
+    if not math.isfinite(vision_bits) or vision_bits <= 0.0:
+        raise ValueError(f"prior vision_bits must be finite and > 0, got {vision_bits!r}")
+    if proxy_errors is not None:
+        if not proxy_errors:
+            raise ValueError("proxy_errors is empty; pass proxy_errors=None to use prior only")
+        trunk_names = {t.name for t in spec.trunk()}
+        matched = len(trunk_names & set(proxy_errors.keys()))
+        if matched == 0:
+            raise ValueError(
+                f"proxy_errors matched 0/{len(trunk_names)} trunk tensors "
+                "(check key naming or adapter)"
+            )
+        if not allow_partial_proxy and matched < len(trunk_names):
+            raise ValueError(
+                f"proxy_errors matched only {matched}/{len(trunk_names)} trunk tensors; "
+                "pass allow_partial_proxy=True (--allow-partial-proxy) to allow fallback"
+            )
+    head = spec.head()
+    trunk_overhead, head_overhead, nonquant_guard_bytes, analytic_overhead = (
+        compute_fixed_overhead_and_guards(spec, prior)
+    )
 
     layers = build_layers(
         spec,
@@ -917,6 +1007,7 @@ def compile_allocation(
         adapter=adapter,
         allowed_bits_trunk=allowed_bits_trunk,
         head_bits=head_target,
+        allow_below_floor=allow_below_floor,
     )
     n_trunk_tensors = sum(len(lyr.tensors) for lyr in layers if lyr.index < int(spec.n_layers))
     fixed_overheads = trunk_overhead + head_overhead
@@ -934,7 +1025,7 @@ def compile_allocation(
         if head.name not in choices:
             raise ValueError("lm_head not inside DP choices")
         hk = float(choices[head.name])
-        if hk < head_floor - 1e-9:
+        if not allow_below_floor and hk < head_floor - 1e-9:
             raise ValueError(f"lm_head K={hk} violates >= {head_floor} floor")
         if abs(hk - head_target) > 1e-9:
             raise ValueError(f"lm_head K={hk} != target {head_target}")
@@ -1139,10 +1230,17 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="allow --proxy-log matching <100%% of trunk tensors (fallback to prior for rest)",
     )
+    ap.add_argument(
+        "--allow-below-floor",
+        action="store_true",
+        default=False,
+        help="explicitly opt in to head_bits below the prior's 6-bit floor (e.g. ablations)",
+    )
     args = ap.parse_args(argv)
 
     from ..adapters import get_adapter, load_prior
     from ..adapters.qwen3_hybrid import build_qwen38_27b_spec
+    from .atomic_io import atomic_write_text
 
     if args.geometry_27b and args.model_dir:
         raise ValueError("--geometry-27b and --model-dir are mutually exclusive")
@@ -1169,32 +1267,12 @@ def main(argv: list[str] | None = None) -> int:
     proxy = load_proxy_errors(args.proxy_log, adapter=adapter) if args.proxy_log else None
     budget_gb = args.resident_budget_gb
     trunk_allowed = None
-    bm = prior.get("byte_model", {})
-    analytic = str(bm.get("overhead_mode", "flat")) == "analytic_suh_svh"
-    marker = int(bm.get("marker_bytes_per_tensor", 4 if analytic else 0))
     trunk = spec.trunk()
     head = spec.head()
-    if analytic:
-        overhead = sum((int(t.shape[0]) + int(t.shape[1])) * 2 + marker for t in trunk)
-        if head is not None:
-            overhead += (int(head.shape[0]) + int(head.shape[1])) * 2 + marker
-    else:
-        overhead = len(trunk) * int(bm.get("overhead_per_tensor_bytes", 165193)) + int(
-            bm.get("head_overhead_bytes", 506884)
-        )
-    nonquant = 0
-    if bm.get("include_nonquant_guards", False):
-        for t in spec.tensors:
-            if (
-                t.is_embed
-                or t.is_head
-                or t.is_mtp
-                or t.is_vision
-                or t.is_sidecar
-                or t.is_quantizable_linear
-            ):
-                continue
-            nonquant += t.guard_storage_bytes()
+    trunk_overhead, head_overhead, nonquant, _analytic = compute_fixed_overhead_and_guards(
+        spec, prior
+    )
+    overhead = trunk_overhead + head_overhead
     trunk_params = sum(t.params for t in trunk)
     head_floor = float(prior.get("floors", {}).get("head_bits", 6.0))
     hb = float(args.head_bits) if args.head_bits is not None else head_floor
@@ -1227,10 +1305,10 @@ def main(argv: list[str] | None = None) -> int:
         allowed_bits_trunk=trunk_allowed,
         head_bits=args.head_bits,
         allow_partial_proxy=bool(args.allow_partial_proxy),
+        allow_below_floor=bool(args.allow_below_floor),
     )
-    Path(args.out_recipe).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out_recipe).write_text(res["recipe_yaml"], encoding="utf-8")
-    Path(args.out_json).write_text(json.dumps(res["allocation"], indent=1), encoding="utf-8")
+    atomic_write_text(args.out_recipe, res["recipe_yaml"])
+    atomic_write_text(args.out_json, json.dumps(res["allocation"], indent=1))
     alloc = res["allocation"]
     print(
         json.dumps(

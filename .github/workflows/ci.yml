@@ -119,11 +119,11 @@ jobs:
               assert data["runtime"]["gdn_recurrent_dtype"] == "fp32", f"{pf.name}: non-fp32 GDN"
               print(f"Prior validated: {pf.name} (family={data['family']}, v={data['version']})")
 
-          # Qwen3.8-27B dry-runs across 8.44, 12, 16, 24 GB resident caps
+          # Qwen3.8-27B dry-runs across continuous 8.44..24 GB resident caps (B2 monotonicity)
           q3_adapter = get_adapter(name="qwen3_hybrid")
           q3_spec = build_qwen38_27b_spec()
           q3_prior = load_prior(priors_dir / "qwen3_hybrid.json")
-          for cap in (8.44, 12.0, 16.0, 24.0):
+          for cap in (8.44, 8.80, 9.20, 10.10, 12.0, 16.0, 24.0):
               allowed = None if cap <= 8.5 else q3_prior["allowed_bits_trunk_upgrade"]
               res = compile_allocation(q3_spec, q3_prior, resident_budget_gb=cap,
                                        adapter=q3_adapter, allowed_bits_trunk=allowed)
@@ -131,7 +131,7 @@ jobs:
               assert pred <= cap + 1e-4, f"Qwen3 27B overshoot: {pred} > {cap}"
               print(f"Qwen3.8-27B cap={cap:.2f} GB -> pred={pred:.4f} GB (ok)")
 
-          # Qwen4-35B-A3B dry-runs across 11.8, 12, 16, 24 GB resident caps
+          # Qwen4-35B-A3B dry-runs across 11.8, 12, 16, 24 GB resident caps (+ #502 gate==up lock)
           q4_adapter = get_adapter(name="qwen4_moe")
           q4_spec = build_qwen4_35b_spec()
           q4_prior = load_prior(priors_dir / "qwen4_moe.json")
@@ -139,7 +139,14 @@ jobs:
               res = compile_allocation(q4_spec, q4_prior, resident_budget_gb=cap, adapter=q4_adapter)
               pred = res["allocation"]["predicted_resident_gb"]
               assert pred <= cap + 1e-4, f"Qwen4 35B overshoot: {pred} > {cap}"
-              print(f"Qwen4-35B-A3B cap={cap:.2f} GB -> pred={pred:.4f} GB (ok)")
+              ch = res["choices"]
+              mismatches = [
+                  k for k, v in ch.items()
+                  if ".mlp.experts." in k and k.endswith(".gate_proj")
+                  and ch.get(k[:-len(".gate_proj")] + ".up_proj") != v
+              ]
+              assert not mismatches, f"Qwen4 #502 gate!=up mismatches: {mismatches[:5]}"
+              print(f"Qwen4-35B-A3B cap={cap:.2f} GB -> pred={pred:.4f} GB (ok, 0 gate!=up)")
           PY
       - name: Verify non-editable wheel install and packaged priors
         run: |

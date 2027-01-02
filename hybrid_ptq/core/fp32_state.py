@@ -126,12 +126,26 @@ def assert_recurrent_fp32(
 
 
 def patch_hf_gdn_fp32(model: Any) -> dict:
-    """Enforce FP32 recurrent state on a HF model/cache."""
-    info = {"config_patched": False, "tensors_cast": 0, "hooked": 0}
+    """Enforce FP32 recurrent state on a HF model/cache (incl. nested text_config/llm_config)."""
+    info: dict[str, Any] = {
+        "config_patched": False,
+        "patched_configs": [],
+        "tensors_cast": 0,
+        "hooked": 0,
+    }
     cfg = getattr(model, "config", None)
-    if cfg is not None and hasattr(cfg, "mamba_ssm_dtype"):
-        cfg.mamba_ssm_dtype = "float32"
-        info["config_patched"] = True
+    if cfg is not None:
+        targets = [("config", cfg)]
+        for sub_name in ("text_config", "llm_config"):
+            sub_cfg = getattr(cfg, sub_name, None)
+            if sub_cfg is not None:
+                targets.append((f"config.{sub_name}", sub_cfg))
+        for path_name, obj in targets:
+            for attr in ("mamba_ssm_dtype", "mamba_ssm_cache_dtype"):
+                if hasattr(obj, attr):
+                    setattr(obj, attr, "float32")
+                    info["config_patched"] = True
+                    info["patched_configs"].append(f"{path_name}.{attr}")
     info["tensors_cast"] += cast_recurrent_to_fp32(model)
 
     def hook(mod, _inp, out):

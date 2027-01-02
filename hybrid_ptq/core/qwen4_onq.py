@@ -17,7 +17,6 @@ import argparse
 import gc
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -29,13 +28,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import calibrate, export_stock, fp32_state
-from .atomic_io import atomic_torch_save, atomic_write_text
+from .atomic_io import atomic_torch_save, atomic_write_text, safe_rmtree
+from .kld_utils import mask_padded_vocab
 from .onq_trainer import (
     BalancedSampler,
     EXL3LinearModule,
     EXL3SVHFunction,
     EXL3UnitLayer,
     RecoverConfig,
+    _check_teacher_vocab_alignment,
     apply_params,
     chunked_lm_head_dynamic_kl,
     cosine_lr,
@@ -88,7 +89,7 @@ class TrainableRMSNormQ4(nn.Module):
 
 
 class TrainableRMSNormGatedQ4(nn.Module):
-    """Qwen4 GDN gated RMSNorm with configurable gate activation (sigmoid on Qwen4)."""
+    """Qwen4 GDN gated RMSNorm with configurable gate activation (full FP32 multiply)."""
 
     def __init__(self, eps: float, weight: torch.Tensor, activation: str = "silu"):
         super().__init__()
@@ -101,7 +102,6 @@ class TrainableRMSNormGatedQ4(nn.Module):
         x = hidden_states.float()
         variance = x.pow(2).mean(-1, keepdim=True)
         x = x * torch.rsqrt(variance + self.eps)
-        x = self.weight.to(input_dtype) * x.to(input_dtype)
         gf = gate.float()
         if self.activation in ("silu", "swish"):
             g = F.silu(gf)
@@ -109,7 +109,7 @@ class TrainableRMSNormGatedQ4(nn.Module):
             g = torch.sigmoid(gf)
         else:
             raise ValueError(f"unsupported Qwen4 gate activation {self.activation!r}")
-        x = x * g
+        x = (self.weight.float() * x) * g
         return x.to(input_dtype)
 
 
@@ -220,8 +220,14 @@ def load_text_exl3_tensors(exl3_dir: str) -> dict:
 
 
 def materialize_nonquant(
-    model: nn.Module, tensors: dict, device: str, embed_device: str = "cpu"
+    model: nn.Module,
+    tensors: dict,
+    device: str,
+    embed_device: str = "cpu",
+    guard_dtype: torch.dtype | None = None,
 ) -> None:
+    if guard_dtype is None:
+        guard_dtype = torch.float16
     for name, p in list(model.named_parameters()):
         if p.device.type != "meta":
             continue
@@ -230,18 +236,20 @@ def materialize_nonquant(
             raise KeyError(f"missing non-quantized tensor {key} for HF param {name}")
         t = tensors.pop(key)
         requires_grad = p.requires_grad
-        if "embed_tokens" in name:
-            new_p = nn.Parameter(
-                t.to(dtype=torch.float16, device=embed_device), requires_grad=requires_grad
-            )
+        if "embed_tokens" in name or "backbone.embeddings" in name:
+            # Preserve native host dtype (e.g. BF16); cast once at GPU boundary in hidden_from_ids.
+            new_p = nn.Parameter(t.to(device=embed_device), requires_grad=requires_grad)
         elif "A_log" in name or "dt_bias" in name:
             new_p = nn.Parameter(
                 t.to(dtype=torch.float32, device=device), requires_grad=requires_grad
             )
         else:
-            new_p = nn.Parameter(
-                t.to(dtype=torch.float16, device=device), requires_grad=requires_grad
-            )
+            cast_t = t.to(dtype=guard_dtype, device=device)
+            if cast_t.is_floating_point() and not torch.isfinite(cast_t.float()).all().item():
+                raise ValueError(
+                    f"non-finite values in non-quantized guard {key} after cast to {guard_dtype}"
+                )
+            new_p = nn.Parameter(cast_t, requires_grad=requires_grad)
         if "." in name:
             parent_name, attr = name.rsplit(".", 1)
             parent = model.get_submodule(parent_name)
@@ -250,19 +258,56 @@ def materialize_nonquant(
         parent._parameters[attr] = new_p
 
 
-def build_exl3_ngram(exl3_dir: str, device: str = "cuda:0"):
+def _resolve_ngram_params(exl3_dir: str | Path, text_cfg=None) -> dict:
+    """Resolve PLE n-gram prefix, dimensions, and EOS token id from model config."""
+    raw_cfg: dict = {}
+    cfg_path = Path(exl3_dir) / "config.json"
+    if cfg_path.is_file():
+        try:
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            raw_cfg = {}
+    tc = raw_cfg.get("text_config") if isinstance(raw_cfg.get("text_config"), dict) else raw_cfg
+
+    def _get(name: str, default):
+        if text_cfg is not None and getattr(text_cfg, name, None) is not None:
+            return getattr(text_cfg, name)
+        if isinstance(tc, dict) and tc.get(name) is not None:
+            return tc[name]
+        if isinstance(raw_cfg, dict) and raw_cfg.get(name) is not None:
+            return raw_cfg[name]
+        return default
+
+    ple_ids = _get("ple_layer_ids", [2])
+    layer_idx = (int(ple_ids[0]) - 1) if isinstance(ple_ids, (list, tuple)) and ple_ids else 1
+    eos_raw = _get("eos_token_id", NGRAM_EOS)
+    if isinstance(eos_raw, (list, tuple)):
+        eos_id = int(eos_raw[0]) if eos_raw else NGRAM_EOS
+    else:
+        eos_id = int(eos_raw)
+    return {
+        "key": f"model.language_model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding",
+        "ngram_size": int(_get("ngram_size", 3)),
+        "heads_per_ngram": int(_get("heads_per_ngram", 8)),
+        "ple_embed_dim": int(_get("ple_embed_dim", 2048)),
+        "eos_token_id": eos_id,
+    }
+
+
+def build_exl3_ngram(exl3_dir: str, device: str = "cuda:0", text_cfg=None):
     from exllamav3 import Config
     from exllamav3.modules.ngram_embedding import NGramEmbedding
 
     cfg = Config.from_directory(exl3_dir)
     cfg.infer_params.ngram_stream_from_disk = False
+    np_cfg = _resolve_ngram_params(exl3_dir, text_cfg=text_cfg)
     ng = NGramEmbedding(
         config=cfg,
-        key=NGRAM_KEY,
-        ngram_size=3,
-        heads_per_ngram=8,
-        ple_embed_dim=2048,
-        eos_token_id=NGRAM_EOS,
+        key=np_cfg["key"],
+        ngram_size=np_cfg["ngram_size"],
+        heads_per_ngram=np_cfg["heads_per_ngram"],
+        ple_embed_dim=np_cfg["ple_embed_dim"],
+        eos_token_id=np_cfg["eos_token_id"],
         stream_from_disk=False,
     )
     ng.load(torch.device(device))
@@ -389,7 +434,7 @@ def build_student_qwen4(
             continue
         old_emb = ple.ple_embedding
         if not ngram_holder:
-            ncfg, ng = build_exl3_ngram(exl3_dir, device=device)
+            ncfg, ng = build_exl3_ngram(exl3_dir, device=device, text_cfg=cfg)
             ngram_holder["cfg"] = ncfg
             ngram_holder["ng"] = ng
             log(f"loaded prepared 8-bit PLE n-gram sidecar in host RAM: mode={ng.mode}")
@@ -492,7 +537,14 @@ def hidden_from_ids_qwen4(student, ids: torch.Tensor, device: str = "cuda:0") ->
 
 
 @torch.no_grad()
-def eval_student_qwen4(student, exl3_modules, eval_segs, device="cuda:0", chunk_size=256):
+def eval_student_qwen4(
+    student,
+    exl3_modules,
+    eval_segs,
+    device="cuda:0",
+    chunk_size=256,
+    valid_vocab: int | None = None,
+):
     lm_head = exl3_modules["lm_head"]
     was_training = student.training
     student.eval()
@@ -507,7 +559,9 @@ def eval_student_qwen4(student, exl3_modules, eval_segs, device="cuda:0", chunk_
     eval_sets = make_eval_sets(eval_segs)
     lm_head.unit_layer.cache_weight(True)
     try:
-        res = evaluate_domains(hidden_fn, project_fn, eval_sets, chunk_size=chunk_size)
+        res = evaluate_domains(
+            hidden_fn, project_fn, eval_sets, chunk_size=chunk_size, valid_vocab=valid_vocab
+        )
     finally:
         lm_head.unit_layer.cache_weight(False)
         student.train(was_training)
@@ -537,6 +591,8 @@ def train_student_qwen4(
     mid_steps: tuple[int, ...] = (48,),
     eval_fn: Callable[[int], dict] | None = None,
     eval_steps: tuple[int, ...] = (),
+    device: str = "cuda:0",
+    valid_vocab: int | None = None,
 ) -> tuple[list, dict, list[int]]:
     lm_head = exl3_modules["lm_head"]
     has_rollouts = any(str(s.get("domain", "")).startswith("rollout_") for s in train_segs)
@@ -581,22 +637,23 @@ def train_student_qwen4(
                 ids, idx, logp, tail = ids[:cap], idx[:cap], logp[:cap], tail[:cap]
                 gm = gm[:cap].clone()
                 gm[-1] = False
-            ids = ids.to("cuda:0")
-            hidden = hidden_from_ids_qwen4(student, ids, device="cuda:0")
+            ids = ids.to(device)
+            hidden = hidden_from_ids_qwen4(student, ids, device=device)
             metrics = {}
             loss = chunked_lm_head_dynamic_kl(
                 hidden,
                 lm_head.unit_layer,
                 lm_head.svh,
-                idx.to("cuda:0"),
-                logp.to("cuda:0"),
-                tail.to("cuda:0"),
-                gm.to("cuda:0"),
+                idx.to(device),
+                logp.to(device),
+                tail.to(device),
+                gm.to(device),
                 chunk_size=cfg.lm_head_chunk,
                 student_topk=cfg.student_topk,
                 loss_scale=1.0 / cfg.grad_accum,
                 metrics=metrics,
                 suh_mult=lm_head.suh_mult,
+                valid_vocab=valid_vocab,
             )
             loss.backward()
             step_loss += metrics["loss_mean"]
@@ -604,6 +661,12 @@ def train_student_qwen4(
             step_cnt += metrics["count"]
             del hidden, loss
         mean_step_loss = step_loss / cfg.grad_accum
+        if (
+            valid_vocab is not None
+            and lm_head.svh.grad is not None
+            and 0 < int(valid_vocab) < lm_head.svh.numel()
+        ):
+            lm_head.svh.grad[int(valid_vocab) :] = 0.0
         trainable = [p for p in student.parameters() if p.requires_grad]
         gn_val, stepped = guarded_optimizer_step(opt, trainable, cfg.grad_clip, mean_step_loss)
         if not stepped:
@@ -712,6 +775,7 @@ def parity_check_student_qwen4(
     min_top1: float = 0.95,
     max_abs_tol: float = 5.0,
     max_logp_mae: float = 0.03,
+    valid_vocab: int | None = None,
 ) -> dict:
     """Mandatory 1-segment logit parity between HF student and stock ExLlamaV3 Stage 1."""
     lm_head = exl3_modules["lm_head"]
@@ -759,16 +823,18 @@ def parity_check_student_qwen4(
             n_gt1 += int((diff > 1.0).sum().item())
             n_gt2 += int((diff > 2.0).sum().item())
             n_gt3 += int((diff > 3.0).sum().item())
-            tr = ref.argmax(dim=-1)
-            ty = yf.argmax(dim=-1)
+            ref_m = mask_padded_vocab(ref, valid_vocab)
+            yf_m = mask_padded_vocab(yf, valid_vocab)
+            tr = ref_m.argmax(dim=-1)
+            ty = yf_m.argmax(dim=-1)
             top_agree += int((tr == ty).sum().item())
             positions += int(tr.numel())
-            lpr = torch.log_softmax(ref, dim=-1)
-            lpy = torch.log_softmax(yf, dim=-1)
+            lpr = torch.log_softmax(ref_m, dim=-1)
+            lpy = torch.log_softmax(yf_m, dim=-1)
             logp_mae_sum += float(
                 (lpy.gather(1, tr[:, None]) - lpr.gather(1, tr[:, None])).abs().sum().item()
             )
-            del h, x, y, yf, ref, diff, lpr, lpy
+            del h, x, y, yf, ref, ref_m, yf_m, diff, lpr, lpy
     student.train(was_training)
     res = {
         "positions": int(positions),
@@ -817,21 +883,44 @@ def _truncate_eval_segments(eval_segs, seq_cap: int):
 
 
 def run_recovery_qwen4(args) -> dict:
+    from . import eval_suite
+
     os.makedirs(args.work_dir, exist_ok=True)
     if args.export and args.out_dir and os.path.exists(args.out_dir):
         raise FileExistsError(f"export out_dir already exists: {args.out_dir}")
+    device = str(getattr(args, "device", "cuda:0") or "cuda:0")
+    trust_remote_code = bool(getattr(args, "trust_remote_code", False))
+    raw_padded = bool(getattr(args, "raw_padded_vocab", False))
+    # Fail fast before spending hours training if custom tokenizer requires --trust-remote-code.
+    if (
+        getattr(args, "export", False)
+        and getattr(args, "exl3_dir", None)
+        and Path(args.exl3_dir).is_dir()
+    ):
+        eval_suite.load_hf_tokenizer(args.exl3_dir, trust_remote_code=trust_remote_code)
     calibrate.set_deterministic(args.seed)
     train_payload = torch.load(args.calib_train, map_location="cpu", weights_only=True)
     eval_payload = torch.load(args.calib_eval, map_location="cpu", weights_only=True)
+    req_valid_vocab = getattr(args, "valid_vocab", None)
+    if raw_padded:
+        valid_vocab = None
+    elif req_valid_vocab is not None:
+        valid_vocab = int(req_valid_vocab)
+    elif "valid_vocab" in train_payload:
+        valid_vocab = train_payload["valid_vocab"]
+    else:
+        valid_vocab = None
+    _check_teacher_vocab_alignment(train_payload, valid_vocab, "calib_train")
+    _check_teacher_vocab_alignment(eval_payload, valid_vocab, "calib_eval")
     train_segs = slice_segments(train_payload)
     eval_segs = slice_segments(eval_payload)
     rollout_segs = []
     if args.rollout_targets:
         if not os.path.exists(args.rollout_targets):
             raise FileNotFoundError(f"rollout targets file not found: {args.rollout_targets}")
-        rollout_segs = slice_segments(
-            torch.load(args.rollout_targets, map_location="cpu", weights_only=True)
-        )
+        rollout_payload = torch.load(args.rollout_targets, map_location="cpu", weights_only=True)
+        _check_teacher_vocab_alignment(rollout_payload, valid_vocab, "rollout_targets")
+        rollout_segs = slice_segments(rollout_payload)
         train_segs = train_segs + rollout_segs
     log(
         f"train segs={len(train_segs)} ({sum(len(s['input_ids']) for s in train_segs)} tok, "
@@ -856,7 +945,8 @@ def run_recovery_qwen4(args) -> dict:
     log(
         f"stabilized config: lr_svh={cfg.lr_svh} lr_norm={cfg.lr_norm} warmup={cfg.warmup_frac} "
         f"grad_clip={cfg.grad_clip} seq_cap={cfg.seq_cap} steps={args.steps} "
-        f"grad_accum={cfg.grad_accum} alphas={cfg.alpha_fallback} eval_tokens_capped="
+        f"grad_accum={cfg.grad_accum} alphas={cfg.alpha_fallback} device={device} "
+        f"valid_vocab={valid_vocab} eval_tokens_capped="
         f"{sum(len(s['input_ids']) for s in eval_segs)}"
     )
 
@@ -869,7 +959,7 @@ def run_recovery_qwen4(args) -> dict:
         raise RuntimeError("eval segment too short for OnQ parity probe")
     probe_ids_path = os.path.join(args.work_dir, "parity_probe_ids.pt")
     stock_logits_path = os.path.join(args.work_dir, "parity_stock_logits.pt")
-    torch.save(probe_ids, probe_ids_path)
+    atomic_torch_save(probe_ids, probe_ids_path)
     log(f"running stock ExLlamaV3 parity probe ({probe_ids.numel()} tokens) in subprocess")
     subprocess.check_call(
         [
@@ -880,7 +970,7 @@ def run_recovery_qwen4(args) -> dict:
             str(args.exl3_dir),
             probe_ids_path,
             stock_logits_path,
-            "cuda:0",
+            device,
         ]
     )
     stock_probe = torch.load(stock_logits_path, map_location="cpu", weights_only=True)
@@ -890,9 +980,17 @@ def run_recovery_qwen4(args) -> dict:
     student, exl3_modules, norm_modules, svh_params, norm_params = build_student_qwen4(
         args.hf_dir,
         args.exl3_dir,
-        device="cuda:0",
+        device=device,
         embed_device="cpu",
         freeze_routed_experts=bool(getattr(args, "freeze_routed_experts", False)),
+    )
+    expected_recurrent_layers = (
+        sum(
+            1
+            for layer in getattr(getattr(student, "model", None), "layers", [])
+            if hasattr(layer, "linear_attn")
+        )
+        or 30
     )
     parity_res = parity_check_student_qwen4(
         student,
@@ -900,10 +998,11 @@ def run_recovery_qwen4(args) -> dict:
         probe_ids,
         stock_logits,
         work_dir=args.work_dir,
-        device="cuda:0",
+        device=device,
         min_top1=float(getattr(args, "parity_min_top1", 0.95)),
         max_abs_tol=float(getattr(args, "parity_max_abs", 5.0)),
         max_logp_mae=float(getattr(args, "parity_max_logp_mae", 0.03)),
+        valid_vocab=valid_vocab,
     )
     del stock_logits
     log(
@@ -916,7 +1015,14 @@ def run_recovery_qwen4(args) -> dict:
     before = None
     if args.eval:
         log("evaluating before recovery")
-        before = eval_student_qwen4(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+        before = eval_student_qwen4(
+            student,
+            exl3_modules,
+            eval_segs,
+            device=device,
+            chunk_size=args.lm_head_chunk,
+            valid_vocab=valid_vocab,
+        )
         p = before["pooled"]
         log(
             f"before: pooled mean={p['mean']:.5f} median={p['median']:.5f} "
@@ -933,7 +1039,14 @@ def run_recovery_qwen4(args) -> dict:
     eval_steps = tuple(int(x) for x in str(args.mid_eval_steps).split(",") if x.strip())
 
     def mid_eval_fn(step_idx: int):
-        return eval_student_qwen4(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+        return eval_student_qwen4(
+            student,
+            exl3_modules,
+            eval_segs,
+            device=device,
+            chunk_size=args.lm_head_chunk,
+            valid_vocab=valid_vocab,
+        )
 
     history, mid_evals, saved_mid_steps = train_student_qwen4(
         student,
@@ -949,6 +1062,8 @@ def run_recovery_qwen4(args) -> dict:
         mid_steps=mid_steps,
         eval_fn=mid_eval_fn if args.eval else None,
         eval_steps=eval_steps,
+        device=device,
+        valid_vocab=valid_vocab,
     )
     peak = round(torch.cuda.max_memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0.0
     log(f"training peak VRAM (allocated) {peak} GB")
@@ -965,7 +1080,12 @@ def run_recovery_qwen4(args) -> dict:
 
         def eval_fn():
             return eval_student_qwen4(
-                student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk
+                student,
+                exl3_modules,
+                eval_segs,
+                device=device,
+                chunk_size=args.lm_head_chunk,
+                valid_vocab=valid_vocab,
             )
 
         def apply_fn(params):
@@ -1051,7 +1171,11 @@ def run_recovery_qwen4(args) -> dict:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             ver = export_stock.verify_stock_load(
-                args.out_dir, device="cuda:0", expected_recurrent_layers=30
+                args.out_dir,
+                device=device,
+                expected_recurrent_layers=expected_recurrent_layers,
+                trust_remote_code=trust_remote_code,
+                valid_vocab=valid_vocab,
             )
             gate_res["stock_load_verify"] = ver
             log(
@@ -1064,7 +1188,7 @@ def run_recovery_qwen4(args) -> dict:
             gate_res["passed"] = False
             exported = False
             if not out_dir_existed:
-                shutil.rmtree(args.out_dir, ignore_errors=True)
+                safe_rmtree(args.out_dir, ignore_errors=True)
     elif args.export:
         log("GATE FAILED: not exporting OnQ model; Stage 1 checkpoint retained")
         apply_params(exl3_modules, norm_modules, orig_params)
@@ -1173,6 +1297,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--parity-max-abs", type=float, default=5.0)
     ap.add_argument("--parity-max-logp-mae", type=float, default=0.03)
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        default=False,
+        help="allow executing custom tokenizer code from exl3-dir (audit repo first)",
+    )
+    ap.add_argument("--valid-vocab", type=int, default=None)
+    ap.add_argument(
+        "--raw-padded-vocab",
+        action="store_true",
+        default=False,
+        help="score over all raw padded vocab columns (for challenge score.py parity)",
+    )
     ap.add_argument("--no-eval", dest="eval", action="store_false", default=True)
     ap.add_argument("--no-export", dest="export", action="store_false", default=True)
     args = ap.parse_args(argv)

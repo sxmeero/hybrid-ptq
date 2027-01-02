@@ -8,7 +8,7 @@
 
 Budget-exact EXL3 quantization for dense, hybrid GDN, and MoE LLMs on a single 24 GB GPU — **100% stock ExLlamaV3 safetensors, zero engine forks**. `hybrid-ptq` pairs hardware-first dynamic programming bit allocation with frozen-trellis **`OnQ-Scale`** KL scale recovery, letting 27B–35B models run locally without custom runtimes, modified kernels, or multi-GPU clusters.
 
-> **Status & Compatibility:** Active MIT-licensed engine (`v1.0.2`; security floor `exllamav3 >= 1.7.6`, recommended `>= 1.8.0`). Reference checkpoints load directly in stock **ExLlamaV3** and **TabbyAPI** (`Qwen3.8-27B` also loads in **`trellis-serve`** and **vLLM XPU**; `Qwen4-35B-A3B` requires stock ExLlamaV3 `>= 1.7.6` or TabbyAPI).
+> **Status & Compatibility:** Active MIT-licensed engine (`v1.0.3`; security floor `exllamav3 >= 1.7.6`, recommended `>= 1.8.0`). Reference checkpoints load directly in stock **ExLlamaV3** and **TabbyAPI** (`Qwen3.8-27B` also loads in **`trellis-serve`** and **vLLM XPU**; `Qwen4-35B-A3B` requires stock ExLlamaV3 `>= 1.7.6` or TabbyAPI).
 
 ---
 
@@ -226,7 +226,7 @@ Full tables, protocols, and negative results live in [docs/BENCHMARKS.md](docs/B
 @software{hybrid_ptq_2027,
   author  = {sxmeero},
   title   = {hybrid-ptq: Single-24 GB-GPU Stock ExLlamaV3 Quantization and Frozen-Trellis OnQ-Scale Recovery},
-  version = {1.0.2},
+  version = {1.0.3},
   year    = {2027},
   license = {MIT},
   url     = {https://github.com/sxmeero/hybrid-ptq}

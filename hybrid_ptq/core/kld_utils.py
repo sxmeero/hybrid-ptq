@@ -3,9 +3,53 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import time
 
 import numpy as np
+
+
+def mask_padded_vocab(logits, valid_vocab: int | None):
+    """Mask padded trailing vocab columns ``[valid_vocab:]`` to ``-inf`` before softmax/argmax.
+
+    When ``valid_vocab`` is ``None`` or ``>= logits.shape[-1]``, returns ``logits`` unchanged.
+    """
+    if valid_vocab is None:
+        return logits
+    v_valid = int(valid_vocab)
+    if v_valid <= 0:
+        raise ValueError(f"valid_vocab must be > 0, got {valid_vocab!r}")
+    if v_valid >= int(logits.shape[-1]):
+        return logits
+    masked = logits.clone()
+    masked[..., v_valid:] = float("-inf")
+    return masked
+
+
+def resolve_valid_vocab(
+    model_dir_or_cfg=None, tokenizer=None, vocab_size: int | None = None
+) -> int | None:
+    """Resolve effective non-padded vocabulary size if strictly smaller than ``vocab_size``."""
+    v_tok = None
+    if tokenizer is not None:
+        try:
+            v_tok = int(len(tokenizer))
+        except Exception:
+            v_tok = None
+    if v_tok is None and isinstance(model_dir_or_cfg, dict):
+        tc = (
+            model_dir_or_cfg.get("text_config")
+            if isinstance(model_dir_or_cfg.get("text_config"), dict)
+            else model_dir_or_cfg
+        )
+        for k in ("valid_vocab_size", "tokenizer_vocab_size"):
+            if isinstance(tc, dict) and tc.get(k):
+                v_tok = int(tc[k])
+                break
+    if v_tok is not None and v_tok > 0:
+        if vocab_size is None or v_tok < int(vocab_size):
+            return v_tok
+    return None
 
 
 def log(prefix: str, msg: str) -> None:
@@ -38,30 +82,50 @@ def find_lm_head(model):
 
 
 def load_model_with_cache(
-    model_dir: str, max_tokens: int, kv_bits: int = 0, device: str = "cuda:0"
+    model_dir: str,
+    max_tokens: int,
+    kv_bits: int = 0,
+    device: str = "cuda:0",
+    ngram_ram: bool | None = None,
 ):
     """Load stock EXL3 model + cache. FP32 GDN recurrent state ALWAYS; optional attention KV quant."""
     import torch
     from exllamav3 import Cache, Config, Model
     from exllamav3.cache import CacheLayer_quant
 
-    config = Config.from_directory(str(model_dir))
-    model = Model.from_config(config)
-    if kv_bits and kv_bits > 0:
-        cache = Cache(
-            model,
-            max_num_tokens=int(max_tokens),
-            max_batch_size=1,
-            layer_type=CacheLayer_quant,
-            k_bits=int(kv_bits),
-            v_bits=int(kv_bits),
-            recurrent_dtype=torch.float,
-        )
-    else:
-        cache = Cache(
-            model, max_num_tokens=int(max_tokens), max_batch_size=1, recurrent_dtype=torch.float
-        )
-    model.load(device)
+    from . import fp32_state
+
+    old_ngram_stream = os.environ.get("EXL3_NGRAM_STREAM")
+    if ngram_ram is not None:
+        os.environ["EXL3_NGRAM_STREAM"] = "0" if ngram_ram else "1"
+    try:
+        config = Config.from_directory(str(model_dir))
+        model = Model.from_config(config)
+        if kv_bits and kv_bits > 0:
+            cache = Cache(
+                model,
+                max_num_tokens=int(max_tokens),
+                max_batch_size=1,
+                layer_type=CacheLayer_quant,
+                k_bits=int(kv_bits),
+                v_bits=int(kv_bits),
+                recurrent_dtype=torch.float,
+            )
+        else:
+            cache = Cache(
+                model,
+                max_num_tokens=int(max_tokens),
+                max_batch_size=1,
+                recurrent_dtype=torch.float,
+            )
+        model.load(device)
+    finally:
+        if ngram_ram is not None:
+            if old_ngram_stream is None:
+                os.environ.pop("EXL3_NGRAM_STREAM", None)
+            else:
+                os.environ["EXL3_NGRAM_STREAM"] = old_ngram_stream
+    fp32_state.assert_exllamav3_cache_fp32(cache, context=str(model_dir))
     return config, model, cache
 
 
@@ -74,6 +138,7 @@ def _score_hidden_rows(
     jj: np.ndarray,
     chunk_rows: int = 128,
     device: str = "cuda:0",
+    valid_vocab: int | None = None,
 ):
     import torch
 
@@ -88,6 +153,7 @@ def _score_hidden_rows(
         hi = torch.from_numpy(hidx[a:b].astype("int64")).to(device)
         hh = h[hi].to(torch.half)
         logits = lm_head.forward(hh, {"reconstruct": False}).float()
+        logits = mask_padded_vocab(logits, valid_vocab)
         rows = r0 + j_slice.astype("int64")
         head = ref.head[rows]
         ids = torch.from_numpy(np.asarray(head["id"], dtype=np.int64)).to(device)
@@ -135,6 +201,7 @@ def score_rows_gpu(
     chunk_rows: int = 128,
     prefill_chunk: int = 4096,
     device: str = "cuda:0",
+    valid_vocab: int | None = None,
 ):
     import torch
 
@@ -163,7 +230,15 @@ def score_rows_gpu(
             jj = j_positions[sel]
             hidx = (sf + jj - p0).astype("int64")
             ck, ct, cnq, cnp = _score_hidden_rows(
-                lm_head, h, hidx, ref, doc_idx, jj, chunk_rows=chunk_rows, device=device
+                lm_head,
+                h,
+                hidx,
+                ref,
+                doc_idx,
+                jj,
+                chunk_rows=chunk_rows,
+                device=device,
+                valid_vocab=valid_vocab,
             )
             kls.extend(ck)
             t1s.extend(ct)
@@ -202,6 +277,7 @@ def score_docs_kld(
     device: str = "cuda:0",
     chunk_rows: int = 128,
     prefill_chunk: int = 4096,
+    valid_vocab: int | None = None,
 ) -> dict:
     """Score a list of golden docs (already loaded model + cache for max token len)."""
     import torch
@@ -236,6 +312,7 @@ def score_docs_kld(
                 chunk_rows=chunk_rows,
                 prefill_chunk=prefill_chunk,
                 device=device,
+                valid_vocab=valid_vocab,
             )
         finally:
             with torch.inference_mode():

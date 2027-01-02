@@ -79,27 +79,28 @@ class Qwen3HybridAdapter(FamilyAdapter):
 
     def role_of(self, key: str) -> str:
         k = self.normalize_key(key)
+        base = k[: -len(".weight")] if k.endswith(".weight") else k
         if self.is_head_key(k):
             return "vocab_out"
         if self.is_mtp_key(k):
             return "mtp"
         if self.is_vision_key(k):
             return "vision"
-        if self.is_embed_key(k):
+        if self.is_embed_key(base):
             return "embed"
-        if self.is_fp32_guard_key(k):
+        if self.is_fp32_guard_key(base):
             return "fp32_guard"
         # GDN/Mamba scalar decay/gate params are never quantized: in_proj_a/in_proj_b are small
         # [num_v_heads, hidden] projections kept in FP16; conv1d depthwise weights stay FP16.
         if (
-            k.endswith((".linear_attn.in_proj_a", ".linear_attn.in_proj_b"))
-            or ".linear_attn.conv1d" in k
+            base.endswith((".linear_attn.in_proj_a", ".linear_attn.in_proj_b"))
+            or ".linear_attn.conv1d" in base
         ):
             return "fp16_guard"
         for suf, role in _ROLE_SUFFIX:
-            if k.endswith(suf):
+            if base.endswith(suf):
                 return role
-        if self.is_norm_key(k):
+        if self.is_norm_key(base):
             return "norm"
         return "other"
 
@@ -168,6 +169,10 @@ class Qwen3HybridAdapter(FamilyAdapter):
             is_full = [str(x) == "full_attention" for x in layer_types]
         else:
             is_full = [((i + 1) % 4 == 0) for i in range(n_layers)]
+        num_v_heads = int(tc.get("linear_num_value_heads", 48) or 48)
+        v_head_dim = int(tc.get("linear_value_head_dim", 128) or 128)
+        conv_k = int(tc.get("linear_conv_kernel_dim", 4) or 4)
+        attn_head_dim = int(tc.get("head_dim", 256) or 256)
         shapes: dict[str, tuple[int, ...]] = {}
         pref = "model.language_model.layers"
         for i in range(n_layers):
@@ -176,13 +181,24 @@ class Qwen3HybridAdapter(FamilyAdapter):
                 shapes[f"{pref}.{i}.self_attn.k_proj"] = (g["kv_out"], hidden)
                 shapes[f"{pref}.{i}.self_attn.v_proj"] = (g["kv_out"], hidden)
                 shapes[f"{pref}.{i}.self_attn.o_proj"] = (hidden, g["attn_dim"])
+                shapes[f"{pref}.{i}.self_attn.q_norm"] = (attn_head_dim,)
+                shapes[f"{pref}.{i}.self_attn.k_norm"] = (attn_head_dim,)
             else:
                 shapes[f"{pref}.{i}.linear_attn.in_proj_qkv"] = (g["qkv_out"], hidden)
                 shapes[f"{pref}.{i}.linear_attn.in_proj_z"] = (g["z_out"], hidden)
                 shapes[f"{pref}.{i}.linear_attn.out_proj"] = (hidden, g["z_out"])
+                shapes[f"{pref}.{i}.linear_attn.in_proj_a"] = (num_v_heads, hidden)
+                shapes[f"{pref}.{i}.linear_attn.in_proj_b"] = (num_v_heads, hidden)
+                shapes[f"{pref}.{i}.linear_attn.conv1d"] = (g["qkv_out"], 1, conv_k)
+                shapes[f"{pref}.{i}.linear_attn.A_log"] = (num_v_heads,)
+                shapes[f"{pref}.{i}.linear_attn.dt_bias"] = (num_v_heads,)
+                shapes[f"{pref}.{i}.linear_attn.norm"] = (v_head_dim,)
             shapes[f"{pref}.{i}.mlp.up_proj"] = (inter, hidden)
             shapes[f"{pref}.{i}.mlp.gate_proj"] = (inter, hidden)
             shapes[f"{pref}.{i}.mlp.down_proj"] = (hidden, inter)
+            shapes[f"{pref}.{i}.input_layernorm"] = (hidden,)
+            shapes[f"{pref}.{i}.post_attention_layernorm"] = (hidden,)
+        shapes["model.language_model.norm"] = (hidden,)
         shapes["model.language_model.embed_tokens"] = (vocab, hidden)
         shapes["lm_head"] = (vocab, hidden)
         return shapes
@@ -207,6 +223,7 @@ class Qwen3HybridAdapter(FamilyAdapter):
             fp32_guard = self.is_fp32_guard_key(key)
             if self.is_norm_key(key) and len(shape) == 1:
                 fp32_guard = False
+            fp16_guard = (not fp32_guard) and role in ("fp16_guard", "norm")
             tensors.append(
                 TensorInfo(
                     name=key,
@@ -218,6 +235,7 @@ class Qwen3HybridAdapter(FamilyAdapter):
                     is_mtp=is_mtp,
                     is_vision=is_vision,
                     fp32_guard=fp32_guard,
+                    fp16_guard=fp16_guard,
                 )
             )
         n_layers = int(tc.get("num_hidden_layers", 0) or 0) or (max_layer + 1)
