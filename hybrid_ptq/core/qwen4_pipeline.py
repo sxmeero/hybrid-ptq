@@ -33,13 +33,24 @@ import tempfile
 import time
 from pathlib import Path
 
-import torch
-
 from .atomic_io import atomic_save_file, atomic_torch_save, atomic_write_text, safe_rmtree
 from .export_stock import analyze_exl3
 
 EXPECTED_EXLLAMAV3 = "1.7.6"
 QWEN4_1207_MTP_COMMIT = "c93e56b887"
+
+
+def _require_exllamav3_floor() -> dict:
+    """Enforce ExLlamaV3 >= ``EXPECTED_EXLLAMAV3`` (accepting 1.8.0+) before Qwen4 pipeline steps."""
+    from . import convert_exl3
+
+    info = convert_exl3.check_exllamav3_api(expected=EXPECTED_EXLLAMAV3)
+    if info.get("version_mismatch"):
+        raise RuntimeError(
+            f"ExLlamaV3 version {info.get('version')!r} is below required floor "
+            f">={EXPECTED_EXLLAMAV3}; upgrade exllamav3 before running Qwen4 pipeline"
+        )
+    return info
 
 
 def check_qwen4_mtp_snapshot(hf_dir: str | Path) -> dict:
@@ -146,6 +157,29 @@ def qwen4_ple_quant_patch():
                     if kwargs.get("qmap") is None:
                         kwargs["qmap"] = "block.ple"
             super().__init__(*args, **kwargs)
+
+        def forward_streams(self, streams, token_history, params, conv_state=None):
+            # ExLlamaV3's fused ext.ple_forward_streams fast path activates when
+            # key_proj/value_proj have quant_type == "fp16" and bypasses Linear.forward,
+            # dropping capture_H["block.ple"] during online conversion. Temporarily clear
+            # quant_type whenever "capture" is active so the reference op-by-op path runs.
+            if isinstance(params, dict) and "capture" in params:
+                kp = getattr(self, "key_proj", None)
+                vp = getattr(self, "value_proj", None)
+                prev_k = getattr(kp, "quant_type", None) if kp is not None else None
+                prev_v = getattr(vp, "quant_type", None) if vp is not None else None
+                try:
+                    if kp is not None:
+                        kp.quant_type = None
+                    if vp is not None:
+                        vp.quant_type = None
+                    return super().forward_streams(streams, token_history, params, conv_state)
+                finally:
+                    if kp is not None:
+                        kp.quant_type = prev_k
+                    if vp is not None:
+                        vp.quant_type = prev_v
+            return super().forward_streams(streams, token_history, params, conv_state)
 
     q4.PLELayer = PatchedPLELayer
     try:
@@ -259,8 +293,9 @@ def prepare_ngram_file(
         )
         return str(out_path)
 
+    _require_exllamav3_floor()
     from exllamav3 import Config, Model
-    from exllamav3.conversion.ngram import prepare_ngram_table_for_conversion
+    from exllamav3.conversion import ngram as ngram_mod
     from exllamav3.modules.ngram_embedding import NGramEmbedding
 
     if not Path(hf_dir).is_dir():
@@ -272,26 +307,41 @@ def prepare_ngram_file(
     for mod in model.modules:
         for m in mod:
             if isinstance(m, NGramEmbedding):
-                ngram_modules.append(m.key)
+                ngram_modules.append(m)
     if not ngram_modules:
         raise RuntimeError(f"no NGramEmbedding module found in {hf_dir}")
-    discovered_prefix = ngram_modules[0]
-    if force and out_path.exists():
+    discovered_prefix = ngram_modules[0].key
+    if out_path.exists() and (
+        force or not _ngram_file_ok(out_path, discovered_prefix, expected_bits=nb)
+    ):
         out_path.unlink()
     eff_cs_search = int(cs_search) if cs_search is not None else (5 if nb <= 6 else 1)
+    if eff_cs_search < 1:
+        raise ValueError(f"cs_search must be >= 1, got {eff_cs_search}")
     log(
-        f"quantizing PLE n-gram table {ngram_modules} at K={nb} "
+        f"quantizing PLE n-gram table {[m.key for m in ngram_modules]} at K={nb} "
         f"(cs_search={eff_cs_search}) -> {out_path}"
     )
-    args = {
-        "out_dir": out_dir,
-        "ngram_bits": nb,
-        "ngram_file": None,
-        "devices": str(int(device)),
-        "bits": 2.5,
-        "cs_search": eff_cs_search,
-    }
-    prepare_ngram_table_for_conversion(args, config, model)
+    if hasattr(ngram_mod, "quantize_ngram_tables") and hasattr(ngram_mod, "ngram_source_for"):
+        sources = [ngram_mod.ngram_source_for(m, config.stc) for m in ngram_modules]
+        ngram_mod.quantize_ngram_tables(
+            sources,
+            out_path=str(out_path),
+            K=nb,
+            devices=[int(device)],
+            cs_search=eff_cs_search,
+            resume=True,
+        )
+    else:
+        args = {
+            "out_dir": out_dir,
+            "ngram_bits": nb,
+            "ngram_file": None,
+            "devices": str(int(device)),
+            "bits": 2.5,
+            "cs_search": eff_cs_search,
+        }
+        ngram_mod.prepare_ngram_table_for_conversion(args, config, model)
     if not _ngram_file_ok(out_path, discovered_prefix, expected_bits=nb):
         raise RuntimeError(
             f"n-gram quantization did not produce expected K={nb} table ({discovered_prefix}) at {out_path}"
@@ -303,6 +353,7 @@ def prepare_ngram_file(
 def _store_hessians_for_module(
     store_dir: Path, step: int, module, capture_H: dict, linear_keys: list[str]
 ) -> dict | None:
+    import torch
     from exllamav3.modules import Linear
 
     linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.qmap in capture_H]
@@ -379,7 +430,10 @@ def capture_clean_hessians(
     max_modules: int | None = None,
     ngram_bits: int = 8,
 ) -> dict:
-    """Deterministic clean teacher-forced Hessian capture for Qwen4 (ExLlamaV3 v1.7.6)."""
+    """Deterministic clean teacher-forced Hessian capture for Qwen4 (ExLlamaV3 >= v1.7.6)."""
+    import torch
+
+    _require_exllamav3_floor()
     from exllamav3 import Config, Model, Tokenizer
     from exllamav3.conversion import convert_model as cm
     from exllamav3.conversion.calibration_data import get_default_calibration
@@ -396,6 +450,13 @@ def capture_clean_hessians(
         )
     lock = calibrate.set_deterministic(seed)
     ngram_path = prepare_ngram_file(hf_dir, out_dir, ngram_bits=ngram_bits, device=device)
+    # Remove any prior manifest/hess_*.pt from an aborted generation before writing fresh files.
+    store_p = Path(store_dir)
+    for stale_h in store_p.glob("hess_*.pt"):
+        stale_h.unlink()
+    stale_manifest = store_p / "manifest.json"
+    if stale_manifest.exists():
+        stale_manifest.unlink()
     t0 = time.time()
 
     with qwen4_ple_quant_patch():
@@ -591,7 +652,9 @@ class Qwen4CleanHessianLoader:
         self.stats = {"calls": 0, "file_loads": 0, "cache_hits": 0}
 
     @staticmethod
-    def _unpack(packed: torch.Tensor, n: int) -> torch.Tensor:
+    def _unpack(packed, n: int):
+        import torch
+
         # ExLlamaV3 v1.7.6 hessian_packed layout: block-packed upper triangle of 64x64 blocks.
         B = 64
         nb = -(-int(n) // B)
@@ -614,6 +677,8 @@ class Qwen4CleanHessianLoader:
         return full if nb * B == n else full[:n, :n].contiguous()
 
     def _ensure_file(self, fname: str) -> None:
+        import torch
+
         if self._loaded_file == fname:
             return
         self._loaded_file = fname
@@ -625,7 +690,7 @@ class Qwen4CleanHessianLoader:
         # Free previous module Hessians promptly.
         gc.collect()
 
-    def _get_full_H(self, fname: str, qmap: str) -> tuple[torch.Tensor, bool]:
+    def _get_full_H(self, fname: str, qmap: str):
         was_loaded = self._loaded_file == fname and qmap in self._loaded_qmaps
         self._ensure_file(fname)
         rec = self._loaded_qmaps[qmap]
@@ -684,6 +749,8 @@ def loader_manifest(store_dir: str | Path) -> dict:
 
 def make_probe_dir(dir_: str) -> str:
     """Probe dir with one fake hin file so convert_model selects precomputed-Hessian mode."""
+    import torch
+
     probe_dir = os.path.join(dir_, "hessian_probe")
     os.makedirs(probe_dir, exist_ok=True)
     probe = os.path.join(probe_dir, "model.language_model.layers.0.input.safetensors")
@@ -780,6 +847,12 @@ def build_convert_qwen4_argv(
                 "when state=None (convert_model.py:1705); use hessian_mode='online' with "
                 "cal_data and optional hout_dir (no 'hin' files) instead"
             )
+        if out_scales is not None and out_scales.strip().lower() == "yaqa" and hout_dir is None:
+            raise ValueError(
+                "--out_scales yaqa is not supported in precomputed mode against a probe dir "
+                "(no hout_diag files present -> silent auto fallback); use hessian_mode='online' "
+                "with a validated --hout-dir"
+            )
         eff_hess = probe_dir or hessian_store
         if not eff_hess:
             raise ValueError("hessian_mode='precomputed' requires hessian_store or probe_dir")
@@ -796,6 +869,8 @@ def build_convert_qwen4_argv(
     else:
         if not cal_data:
             raise ValueError("hessian_mode='online' requires cal_data (-cd)")
+        if out_scales is not None and out_scales.strip().lower() == "yaqa" and hout_dir is None:
+            raise ValueError("hessian_mode='online' with --out_scales yaqa requires --hout-dir")
         argv += ["-cd", str(cal_data)]
         if cal_rows is not None:
             argv += ["-cr", str(int(cal_rows))]
@@ -843,6 +918,9 @@ def convert_qwen4(
     out_scales: str | None = None,
     moe_affinity_eps: float | None = None,
 ) -> dict:
+    import torch
+
+    _require_exllamav3_floor()
     from exllamav3.conversion import convert_model as cm
 
     from . import calibrate, hout_diag
@@ -857,6 +935,8 @@ def convert_qwen4(
         codebook,
         allow_below_floor=allow_below_floor,
     )
+    if not math.isfinite(float(resident_cap_gb)) or float(resident_cap_gb) <= 0.0:
+        raise ValueError(f"invalid resident_cap_gb: {resident_cap_gb}")
     if hessian_mode not in ("precomputed", "online"):
         raise ValueError(f"hessian_mode must be 'precomputed' or 'online', got {hessian_mode!r}")
     if hessian_mode == "precomputed":
@@ -864,6 +944,10 @@ def convert_qwen4(
             raise ValueError(
                 "ExLlamaV3 silently disables -mae (moe_affinity_eps) in precomputed Hessian mode "
                 "when state=None (convert_model.py:1705); use hessian_mode='online' instead"
+            )
+        if out_scales is not None and out_scales.strip().lower() == "yaqa" and hout_dir is None:
+            raise ValueError(
+                "--out_scales yaqa is not supported in precomputed mode without hout_dir"
             )
         if not hessian_store:
             raise ValueError("hessian_mode='precomputed' requires hessian_store")
@@ -874,6 +958,8 @@ def convert_qwen4(
             )
         if hout_dir is not None:
             hout_diag.validate_hout_dir(hout_dir)
+        elif out_scales is not None and out_scales.strip().lower() == "yaqa":
+            raise ValueError("hessian_mode='online' with --out_scales yaqa requires --hout-dir")
 
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(work_dir, exist_ok=True)
@@ -939,18 +1025,17 @@ def convert_qwen4(
         eff_cal_rows = cal_rows
         eff_cal_cols = cal_cols
         if (eff_cal_rows is None or eff_cal_cols is None) and cal_data and Path(cal_data).is_file():
-            with contextlib.suppress(ImportError, OSError, ValueError, RuntimeError):
-                from safetensors import safe_open
+            from safetensors import safe_open
 
-                with safe_open(str(cal_data), framework="pt", device="cpu") as sf:
-                    key = "input_ids" if "input_ids" in sf.keys() else next(iter(sf.keys()), None)
-                    if key is not None:
-                        shp = sf.get_slice(key).get_shape()
-                        if len(shp) == 2:
-                            if eff_cal_rows is None:
-                                eff_cal_rows = int(shp[0])
-                            if eff_cal_cols is None:
-                                eff_cal_cols = int(shp[1])
+            with safe_open(str(cal_data), framework="pt", device="cpu") as sf:
+                key = "input_ids" if "input_ids" in sf.keys() else next(iter(sf.keys()), None)
+                if key is not None:
+                    shp = sf.get_slice(key).get_shape()
+                    if len(shp) == 2:
+                        if eff_cal_rows is None:
+                            eff_cal_rows = int(shp[0])
+                        if eff_cal_cols is None:
+                            eff_cal_cols = int(shp[1])
         argv = build_convert_qwen4_argv(
             hf_dir,
             out_dir,

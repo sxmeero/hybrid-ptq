@@ -114,13 +114,13 @@ class TestHoutDiagHFCapture(unittest.TestCase):
             manifest = json.loads(buf.getvalue())
             self.assertEqual(manifest["schema"], hout_diag.HOUT_SCHEMA)
             self.assertEqual(manifest["n_rows"], 4)
-            self.assertEqual(manifest["n_keys"], 4)
+            self.assertEqual(manifest["n_keys"], 5)
             self.assertTrue((out_dir / "manifest.json").is_file())
 
             report = hout_diag.validate_hout_dir(out_dir)
             self.assertTrue(report["ok"])
             self.assertFalse(report["has_hin"])
-            self.assertEqual(report["n_files"], 4)
+            self.assertEqual(report["n_files"], 5)
             self.assertEqual(report["zero_keys"], [])
 
             for name, p in fake_model.named_parameters():
@@ -170,6 +170,7 @@ class TestHoutDiagHFCapture(unittest.TestCase):
             self.assertEqual(
                 manifest["keys"],
                 [
+                    "lm_head",
                     "model.language_model.layers.0.proj_in",
                     "model.language_model.layers.0.proj_out",
                 ],

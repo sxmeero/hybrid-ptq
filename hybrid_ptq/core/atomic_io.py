@@ -148,7 +148,13 @@ def safe_rmtree(path: str | Path, ignore_errors: bool = False) -> None:
             if not ignore_errors:
                 raise
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(p, ignore_errors=ignore_errors, onexc=_clear_ro)
-    else:
-        shutil.rmtree(p, ignore_errors=ignore_errors, onerror=_clear_ro)
+    # Always pass ignore_errors=False to shutil.rmtree: CPython replaces onexc/onerror with a
+    # no-op whenever ignore_errors=True is forwarded, which disables _clear_ro on read-only files.
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(p, ignore_errors=False, onexc=_clear_ro)
+        else:
+            shutil.rmtree(p, ignore_errors=False, onerror=_clear_ro)
+    except OSError:
+        if not ignore_errors:
+            raise

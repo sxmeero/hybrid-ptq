@@ -215,6 +215,34 @@ def build_convert_argv(
         nb = float(ngram_bits)
         if not math.isfinite(nb) or abs(nb - round(nb)) > 1e-9 or not (1 <= int(round(nb)) <= 8):
             raise ValueError(f"ngram_bits must be an integer in [1, 8], got {ngram_bits!r}")
+    if precomputed_hessians and extra:
+        for i, tok in enumerate(extra):
+            t_s = str(tok)
+            if t_s in ("-mae", "--moe_affinity_eps") and i + 1 < len(extra):
+                if float(extra[i + 1]) > 0.0:
+                    raise ValueError(
+                        "ExLlamaV3 silently disables -mae in precomputed streamed mode (state=None); "
+                        "use online_convert() instead"
+                    )
+            elif t_s.startswith(("-mae=", "--moe_affinity_eps=")):
+                if float(t_s.split("=", 1)[1]) > 0.0:
+                    raise ValueError(
+                        "ExLlamaV3 silently disables -mae in precomputed streamed mode (state=None); "
+                        "use online_convert() instead"
+                    )
+            elif (
+                t_s == "--out_scales" and i + 1 < len(extra) and str(extra[i + 1]).lower() == "yaqa"
+            ):
+                raise ValueError(
+                    "--out_scales yaqa is not supported in precomputed streamed mode (no hout_diag)"
+                )
+            elif t_s.lower() == "--out_scales=yaqa":
+                raise ValueError(
+                    "--out_scales yaqa is not supported in precomputed streamed mode (no hout_diag)"
+                )
+    if out_scales is not None and out_scales.strip().lower() == "yaqa":
+        if precomputed_hessians or hout_dir is None:
+            raise ValueError("--out_scales yaqa requires online mode with a validated --hout-dir")
     if extra and any(tok == "-mar" or str(tok).startswith("-mar=") for tok in extra):
         raise ValueError(
             "nonexistent flag '-mar' is forbidden; use moe_affinity_eps ('-mae') instead"
@@ -326,6 +354,7 @@ def streamed_convert(
             device,
             extra,
             allow_below_floor=allow_below_floor,
+            precomputed_hessians=True,
         )
         args = cm.parser.parse_args(argv)
         args.hessians = make_probe_dir(run_tmp)
@@ -400,16 +429,16 @@ def online_convert(
     allow_below_floor: bool = False,
     *,
     hout_dir: str | None = None,
-    out_scales: str | None = "yaqa",
-    moe_affinity_eps: float | None = 0.05,
+    out_scales: str | None = None,
+    moe_affinity_eps: float | None = None,
     ngram_bits: int | None = None,
     cal_rows: int | None = None,
     cal_cols: int | None = None,
 ) -> dict:
     """Run Stage-1 online quantized-stream EXL3 conversion (live ``state``, no ``hin`` probe).
 
-    Supports ``--out_scales yaqa`` paired with a validated ``hout_dir`` (strictly ZERO ``"hin"``
-    keys), ``-mae`` MoE affinity regularization, and ``-ngb`` sidecar bitwidth.
+    Defaults ``out_scales`` to ``"yaqa"`` whenever ``hout_dir`` is provided (else ``None`` /
+    ExLlamaV3 ``"auto"``) and ``moe_affinity_eps`` to ``0.05`` unless explicitly overridden.
     """
     import torch
     from exllamav3.conversion import convert_model as cm
@@ -429,6 +458,10 @@ def online_convert(
         raise ValueError(f"invalid resident_cap_gb: {resident_cap_gb}")
     if not cal_data or not Path(cal_data).is_file():
         raise FileNotFoundError(f"cal_data file does not exist: {cal_data!r}")
+    eff_out_scales = "yaqa" if (out_scales is None and hout_dir is not None) else out_scales
+    if eff_out_scales is not None and eff_out_scales.strip().lower() == "yaqa" and hout_dir is None:
+        raise ValueError("online_convert with out_scales='yaqa' requires a validated hout_dir")
+    eff_mae = 0.05 if moe_affinity_eps is None else moe_affinity_eps
     hout_validation = None
     if hout_dir is not None:
         hout_validation = hout_diag.validate_hout_dir(hout_dir)
@@ -447,12 +480,12 @@ def online_convert(
         device,
         extra,
         allow_below_floor=allow_below_floor,
-        out_scales=out_scales,
+        out_scales=eff_out_scales,
         hout_dir=hout_dir,
         cal_data=cal_data,
         cal_rows=cal_rows,
         cal_cols=cal_cols,
-        moe_affinity_eps=moe_affinity_eps,
+        moe_affinity_eps=eff_mae,
         ngram_bits=ngram_bits,
         precomputed_hessians=False,
     )
@@ -486,8 +519,8 @@ def online_convert(
         "cal_data": str(cal_data),
         "hout_dir": str(hout_dir) if hout_dir is not None else None,
         "hout_validation": hout_validation,
-        "out_scales": out_scales,
-        "moe_affinity_eps": moe_affinity_eps,
+        "out_scales": eff_out_scales,
+        "moe_affinity_eps": eff_mae,
         "ngram_bits": ngram_bits,
         "accounting": acct,
         "sec": elapsed,
@@ -609,8 +642,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         extra: list[str] = []
         if args.out_scales is not None:
+            if args.out_scales.strip().lower() == "yaqa":
+                raise ValueError(
+                    "--out-scales yaqa is not supported in precomputed streamed mode; "
+                    "pass --online with --cal-data and --hout-dir"
+                )
             extra += ["--out_scales", args.out_scales]
         if args.ngram_bits is not None:
+            if isinstance(args.ngram_bits, bool) or not (1 <= int(args.ngram_bits) <= 8):
+                raise ValueError(
+                    f"--ngram-bits must be an integer in [1, 8], got {args.ngram_bits!r}"
+                )
             extra += ["-ngb", str(int(args.ngram_bits))]
         res = streamed_convert(
             args.hf_dir,

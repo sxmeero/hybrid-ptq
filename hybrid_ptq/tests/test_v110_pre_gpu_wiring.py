@@ -378,8 +378,14 @@ class TestFix1VramAutoDetectAndEChunk(unittest.TestCase):
             self.assertEqual(ot.resolve_device_vram_gb("cpu", None), 24.0)
             self.assertEqual(ot.resolve_device_vram_gb("cpu", ""), 24.0)
 
-        props_40 = SimpleNamespace(total_memory=int(40e9))
-        props_80 = SimpleNamespace(total_memory=int(80e9))
+        props_24 = SimpleNamespace(total_memory=24 * 1024**3)
+        props_40 = SimpleNamespace(total_memory=40 * 1024**3)
+        props_80 = SimpleNamespace(total_memory=80 * 1024**3)
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.get_device_properties", return_value=props_24),
+        ):
+            self.assertAlmostEqual(ot.resolve_device_vram_gb("cuda:0", "auto"), 24.0, places=4)
         with (
             mock.patch("torch.cuda.is_available", return_value=True),
             mock.patch("torch.cuda.get_device_properties", return_value=props_40),

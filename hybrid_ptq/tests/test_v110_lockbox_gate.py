@@ -373,6 +373,7 @@ class TestLockboxGateV2RejectionsAndLeakage(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, "-c", script],
             cwd=str(REPO_ROOT),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,

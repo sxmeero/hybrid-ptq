@@ -429,7 +429,7 @@ def verify_stock_load(
                 if not is_stock_tensor_key(k):
                     custom.append(k)
     if custom:
-        raise AssertionError(f"non-stock tensor keys found in export: {custom[:5]}")
+        raise RuntimeError(f"non-stock tensor keys found in export: {custom[:5]}")
     config = Config.from_directory(model_dir)
     model = Model.from_config(config)
     cache = None
@@ -481,16 +481,19 @@ def verify_stock_load(
             with torch.inference_mode():
                 cache.release_state(state)
         if out is None or not torch.isfinite(out.float()).all().item():
-            raise AssertionError("stock load forward produced non-finite output")
-        rec_dtypes = fp32_state.assert_exllamav3_cache_fp32(cache, context=model_dir)
+            raise RuntimeError("stock load forward produced non-finite output")
+        try:
+            rec_dtypes = fp32_state.assert_exllamav3_cache_fp32(cache, context=model_dir)
+        except AssertionError as exc:
+            raise RuntimeError(str(exc)) from exc
         uniq = sorted(set(rec_dtypes.values()))
         if uniq != ["torch.float32"]:
-            raise AssertionError(f"stock load recurrent_state dtypes {uniq} != torch.float32")
+            raise RuntimeError(f"stock load recurrent_state dtypes {uniq} != torch.float32")
         info["recurrent_dtype"] = "torch.float32"
         info["recurrent_state_layers"] = len(rec_dtypes)
         if expected_recurrent_layers is not None:
             if len(rec_dtypes) != int(expected_recurrent_layers):
-                raise AssertionError(
+                raise RuntimeError(
                     f"stock load recurrent layers {len(rec_dtypes)} != expected {expected_recurrent_layers}"
                 )
             info["recurrent_state_layers_expected"] = int(expected_recurrent_layers)

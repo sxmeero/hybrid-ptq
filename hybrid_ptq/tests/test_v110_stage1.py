@@ -595,6 +595,11 @@ class TestStage1ConvertAndQwen4Pipeline(unittest.TestCase):
 
             with (
                 _patch_modules(mods),
+                mock.patch.object(
+                    qwen4_pipeline,
+                    "_require_exllamav3_floor",
+                    return_value={"version": "1.8.0", "api_ok": True},
+                ),
                 mock.patch.object(qwen4_pipeline, "prepare_ngram_file", side_effect=_fake_prep),
                 mock.patch.object(
                     qwen4_pipeline, "qwen4_ple_quant_patch", lambda: mock.MagicMock()

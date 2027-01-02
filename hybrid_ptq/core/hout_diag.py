@@ -152,13 +152,21 @@ def estimate_hout_capture_memory(
     lm_head_chunk_bytes = cr * vs * 4 * 3 + sl * hs * 4
     lm_head_vram_bytes = lm_head_weights_bytes + lm_head_chunk_bytes
 
+    # Full-model BF16/FP16 CPU weight bytes (if loaded whole via from_pretrained(device_map="cpu"))
+    full_model_weight_bytes = nl * eff_layer_params * db + vs * hs * db
+    streaming_host_total_bytes = host_total_bytes + eff_layer_params * db
+    full_cpu_load_total_bytes = host_total_bytes + full_model_weight_bytes
+
     driver_overhead_bytes = 512_000_000  # 0.5 GB CUDA context / allocator headroom
     peak_vram_bytes = max(layer_vram_bytes, lm_head_vram_bytes) + driver_overhead_bytes
 
     host_boundary_gb = round(host_boundary_bytes / 1e9, 4)
     host_total_gb = round(host_total_bytes / 1e9, 4)
+    streaming_host_total_gb = round(streaming_host_total_bytes / 1e9, 4)
+    full_cpu_load_host_gb = round(full_cpu_load_total_bytes / 1e9, 4)
     peak_vram_gb = round(peak_vram_bytes / 1e9, 4)
-    fits_host = bool(host_total_gb <= float(host_cap_gb) + 1e-9)
+    fits_host = bool(streaming_host_total_gb <= float(host_cap_gb) + 1e-9)
+    fits_full_cpu_load = bool(full_cpu_load_host_gb <= float(host_cap_gb) + 1e-9)
     fits_vram = bool(peak_vram_gb <= float(vram_cap_gb) + 1e-9)
 
     return {
@@ -181,6 +189,10 @@ def estimate_hout_capture_memory(
         "host_accum_bytes": int(host_accum_bytes),
         "host_total_bytes": int(host_total_bytes),
         "host_total_gb": host_total_gb,
+        "streaming_host_total_gb": streaming_host_total_gb,
+        "full_model_weight_gb": round(full_model_weight_bytes / 1e9, 4),
+        "full_cpu_load_host_gb": full_cpu_load_host_gb,
+        "fits_full_cpu_load": fits_full_cpu_load,
         "layer_weights_bytes": int(layer_weights_bytes),
         "layer_weights_gb": round(layer_weights_bytes / 1e9, 4),
         "weight_grad_bytes": weight_grad_bytes,
@@ -496,6 +508,8 @@ def compute_mc_fisher_grad_hidden(
     chunk_rows: int = 64,
     valid_vocab: int | None = None,
     generator=None,
+    lm_head_accum: dict | None = None,
+    lm_head_key: str = "lm_head",
 ):
     """Compute chunked multi-sample empirical Fisher gradient ``dL / d_hidden``.
 
@@ -506,6 +520,8 @@ def compute_mc_fisher_grad_hidden(
         g_mc = (1 / sqrt(S)) * sum_{s=1..S} d(-log p(y_s | h)) / dh
 
     which satisfies ``E[g_mc g_mc^T] = F(h)`` while running one backward pass through the trunk.
+    When ``lm_head_accum`` is provided, also accumulates ``lm_head`` output-side diagonal Fisher
+    ``sum(grad_logits^2)`` under ``lm_head_key`` with zero extra forward/backward pass.
     """
     import torch
     import torch.nn.functional as F
@@ -550,6 +566,14 @@ def compute_mc_fisher_grad_hidden(
             grad_logits = (float(ns) * probs_det - counts) * inv_sqrt_s
             if valid_vocab is not None and int(valid_vocab) < int(grad_logits.shape[-1]):
                 grad_logits[..., int(valid_vocab) :] = 0.0
+            if lm_head_accum is not None:
+                _accum_diag(
+                    lm_head_accum,
+                    lm_head_key,
+                    (grad_logits.detach().float() ** 2)
+                    .reshape(-1, grad_logits.shape[-1])
+                    .sum(dim=0),
+                )
             (g_h,) = torch.autograd.grad(
                 logits,
                 h_chunk,
@@ -611,7 +635,11 @@ def save_hout_dir(
     return manifest
 
 
-def validate_hout_dir(hout_dir: str | Path) -> dict:
+def validate_hout_dir(
+    hout_dir: str | Path,
+    *,
+    required_keys: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> dict:
     """Verify ``hout_dir`` matches ExLlamaV3 ``hout_diag`` disk schema with ZERO ``"hin"`` keys."""
     import torch
     from safetensors import safe_open
@@ -625,7 +653,9 @@ def validate_hout_dir(hout_dir: str | Path) -> dict:
 
     total_elements = 0
     zero_keys: list[str] = []
+    present_keys: set[str] = set()
     for f in files:
+        present_keys.add(f.stem)
         with safe_open(str(f), framework="pt", device="cpu") as sf:
             t_keys = list(sf.keys())
             if "hin" in t_keys:
@@ -654,6 +684,14 @@ def validate_hout_dir(hout_dir: str | Path) -> dict:
         if float(t.abs().sum().item()) == 0.0:
             zero_keys.append(f.stem)
 
+    if required_keys is not None:
+        req = {str(k) for k in required_keys}
+        missing = sorted(req - present_keys)
+        if missing:
+            raise ValueError(
+                f"hout_dir missing {len(missing)}/{len(req)} required key(s), e.g. {missing[:5]}"
+            )
+
     return {
         "hout_dir": str(d),
         "schema": HOUT_SCHEMA,
@@ -663,6 +701,26 @@ def validate_hout_dir(hout_dir: str | Path) -> dict:
         "has_hin": False,
         "ok": True,
     }
+
+
+def _is_stacked_experts_module(mod) -> bool:
+    import torch
+
+    down = getattr(mod, "down_proj", None)
+    if not isinstance(down, torch.Tensor) or down.ndim != 3:
+        return False
+    gu = getattr(mod, "gate_up_proj", None)
+    up = getattr(mod, "up_proj", None)
+    return (isinstance(gu, torch.Tensor) and gu.ndim == 3) or (
+        isinstance(up, torch.Tensor) and up.ndim == 3
+    )
+
+
+def _stacked_expert_mlp_prefix(layer_prefix: str, sub_name: str) -> str:
+    full = f"{layer_prefix}.{sub_name}" if sub_name else layer_prefix
+    if full.endswith(".experts"):
+        return full[: -len(".experts")]
+    return full
 
 
 def capture_hout_diag_from_layers(
@@ -682,6 +740,9 @@ def capture_hout_diag_from_layers(
     layer_forward_fn: Callable | None = None,
     generator=None,
     mem_estimate: dict | None = None,
+    capture_lm_head: bool = True,
+    lm_head_key: str = "lm_head",
+    row_context_fn: Callable[[int], None] | None = None,
 ) -> dict:
     """Capture ``hout_diag`` layer-by-layer with 1-row GPU execution and zero ``dW`` allocation."""
     import torch
@@ -725,6 +786,8 @@ def capture_hout_diag_from_layers(
                     p.requires_grad_(False)
                 with torch.no_grad():
                     for r in range(m):
+                        if row_context_fn is not None:
+                            row_context_fn(mb_start + r)
                         boundaries[l_idx][r] = cur_rows[r]
                         x_dev = cur_rows[r].to(device)
                         y_dev = (
@@ -741,6 +804,8 @@ def capture_hout_diag_from_layers(
         # 2. Chunked multi-sample empirical Fisher gradient at lm_head (1 row at a time).
         grad_rows: list[torch.Tensor] = []
         for r in range(m):
+            if row_context_fn is not None:
+                row_context_fn(mb_start + r)
             h_dev = cur_rows[r].to(device)
             g_dev = compute_mc_fisher_grad_hidden(
                 h_dev,
@@ -749,6 +814,8 @@ def capture_hout_diag_from_layers(
                 chunk_rows=cr,
                 valid_vocab=valid_vocab,
                 generator=generator,
+                lm_head_accum=accum if capture_lm_head else None,
+                lm_head_key=lm_head_key,
             )
             grad_rows.append(g_dev.detach().cpu())
             del h_dev, g_dev
@@ -765,6 +832,7 @@ def capture_hout_diag_from_layers(
             if load_fn is not None:
                 load_fn(l_idx, layer, device)
             handles = []
+            patched_experts: list[tuple[object, Callable]] = []
             try:
                 for p in layer.parameters():
                     p.requires_grad_(False)
@@ -775,23 +843,79 @@ def capture_hout_diag_from_layers(
 
                         def _make_hook(_k: str):
                             def _hook(_mod, _inp, out):
-                                if out is not None and out.requires_grad:
-                                    out.register_hook(
-                                        lambda g, _kk=_k: _accum_diag(
-                                            accum,
-                                            _kk,
-                                            (g.detach().float() ** 2)
-                                            .reshape(-1, g.shape[-1])
-                                            .sum(dim=0),
-                                        )
+                                if out is None or not isinstance(out, torch.Tensor):
+                                    return None
+                                if not out.is_floating_point():
+                                    return None
+                                # For input-id-driven frozen projections (e.g. PLE key_proj/value_proj),
+                                # `out.requires_grad` starts False because neither input nor weight requires
+                                # grad; enabling grad on the output activation captures exact dL/d(out)
+                                # without making any weight parameter trainable (0 dW bytes).
+                                target_out = out
+                                if not target_out.requires_grad:
+                                    target_out = target_out.detach().requires_grad_(True)
+                                target_out.register_hook(
+                                    lambda g, _kk=_k: _accum_diag(
+                                        accum,
+                                        _kk,
+                                        (g.detach().float() ** 2)
+                                        .reshape(-1, g.shape[-1])
+                                        .sum(dim=0),
                                     )
+                                )
+                                return target_out if target_out is not out else None
 
                             return _hook
 
                         handles.append(sub_mod.register_forward_hook(_make_hook(lin_key)))
+                    elif _is_stacked_experts_module(sub_mod):
+                        mlp_pfx = _stacked_expert_mlp_prefix(prefix, sub_name)
+                        orig_fwd = sub_mod.forward
+                        has_gu = (
+                            getattr(sub_mod, "gate_up_proj", None) is not None
+                            and sub_mod.gate_up_proj.ndim == 3
+                        )
+                        proj_p = sub_mod.gate_up_proj if has_gu else sub_mod.up_proj
+                        down_p = sub_mod.down_proj
+                        n_exp = int(proj_p.shape[0])
+                        # Seed zero accumulators so every expert key is guaranteed present even on tiny smoke rows.
+                        proj_out_dim = int(proj_p.shape[1]) // (2 if has_gu else 1)
+                        down_out_dim = int(down_p.shape[1])
+                        for e_idx in range(n_exp):
+                            if has_gu:
+                                accum.setdefault(
+                                    f"{mlp_pfx}.experts.{e_idx}.gate_proj",
+                                    torch.zeros(proj_out_dim, dtype=torch.float32),
+                                )
+                            accum.setdefault(
+                                f"{mlp_pfx}.experts.{e_idx}.up_proj",
+                                torch.zeros(proj_out_dim, dtype=torch.float32),
+                            )
+                            accum.setdefault(
+                                f"{mlp_pfx}.experts.{e_idx}.down_proj",
+                                torch.zeros(down_out_dim, dtype=torch.float32),
+                            )
+
+                        def _make_expert_fwd(_m, _pfx: str, _gated: bool):
+                            def _wrapped(hidden_states, top_k_index, top_k_weights):
+                                return run_stacked_experts_with_hout(
+                                    _m,
+                                    hidden_states,
+                                    top_k_index,
+                                    top_k_weights,
+                                    prefix=_pfx,
+                                    gated=_gated,
+                                )
+
+                            return _wrapped
+
+                        sub_mod.forward = _make_expert_fwd(sub_mod, mlp_pfx, has_gu)
+                        patched_experts.append((sub_mod, orig_fwd))
 
                 with hout_recorder_context(_expert_recorder):
                     for r in range(m):
+                        if row_context_fn is not None:
+                            row_context_fn(mb_start + r)
                         x_cpu = boundaries[l_idx][r]
                         if x_cpu is None or not x_cpu.is_floating_point():
                             raise ValueError(
@@ -821,6 +945,8 @@ def capture_hout_diag_from_layers(
                             f"layer {l_idx} param {name!r} allocated grad or turned trainable"
                         )
             finally:
+                for sub_mod, orig_fwd in patched_experts:
+                    sub_mod.forward = orig_fwd
                 for h in handles:
                     h.remove()
                 boundaries[l_idx] = [None] * m
@@ -842,7 +968,7 @@ def capture_hout_diag_from_layers(
         micro_batch_rows=mb,
         mem_estimate=mem_estimate,
     )
-    validation = validate_hout_dir(hout_dir)
+    validation = validate_hout_dir(hout_dir, required_keys=list(averaged.keys()))
     manifest["validation"] = validation
     return manifest
 
@@ -1023,6 +1149,448 @@ def _resolve_hf_model_parts(model):
     return embed_tokens, layers, final_norm, lm_head, layer_prefixes
 
 
+def _load_local_safetensors_weight_map(hf_dir: Path) -> dict[str, Path] | None:
+    """Return ``{tensor_key: safetensors_file_path}`` for a local HF directory, or ``None``."""
+    if not hf_dir.is_dir():
+        return None
+    idx_file = hf_dir / "model.safetensors.index.json"
+    if idx_file.is_file():
+        raw = json.loads(idx_file.read_text(encoding="utf-8"))
+        wmap = raw.get("weight_map")
+        if isinstance(wmap, dict) and wmap:
+            out: dict[str, Path] = {}
+            for k, fname in wmap.items():
+                p = hf_dir / str(fname)
+                if not p.is_file():
+                    return None
+                out[str(k)] = p
+            return out
+    single = hf_dir / "model.safetensors"
+    if single.is_file():
+        from safetensors import safe_open
+
+        with safe_open(str(single), framework="pt", device="cpu") as sf:
+            return {k: single for k in sf.keys()}
+    shards = sorted(hf_dir.glob("*.safetensors"))
+    if shards:
+        from safetensors import safe_open
+
+        out = {}
+        for sh in shards:
+            if sh.name == "ngram_embedding.safetensors":
+                continue
+            with safe_open(str(sh), framework="pt", device="cpu") as sf:
+                for k in sf.keys():
+                    out[k] = sh
+        return out or None
+    return None
+
+
+def _make_disk_sharded_embedding(shards: list[tuple[str, Path, int]], dtype):
+    """Build a read-only safetensors-backed ``nn.Module`` embedding (0 GB RAM/VRAM for PLE tables)."""
+    import bisect
+
+    import torch
+    import torch.nn as nn
+    from safetensors import safe_open
+
+    class _DiskShardedEmbedding(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._shards = shards
+            self._dtype = dtype
+            self._cum_rows: list[int] = []
+            total = 0
+            for _k, _p, nr in shards:
+                total += int(nr)
+                self._cum_rows.append(total)
+            self.register_buffer(
+                "weight",
+                torch.empty(
+                    (0,), dtype=dtype if dtype is not None else torch.float32, device="cpu"
+                ),
+                persistent=False,
+            )
+
+        def forward(self, indices):
+            flat = indices.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+            uniq, inv = torch.unique(flat, return_inverse=True)
+            uniq_list = uniq.tolist()
+            by_shard: dict[int, list[tuple[int, int]]] = {}
+            for ui, row_id in enumerate(uniq_list):
+                s_idx = bisect.bisect_right(self._cum_rows, row_id)
+                if s_idx >= len(self._shards):
+                    raise IndexError(
+                        f"ngram index {row_id} out of range (total {self._cum_rows[-1]})"
+                    )
+                base = 0 if s_idx == 0 else self._cum_rows[s_idx - 1]
+                by_shard.setdefault(s_idx, []).append((ui, row_id - base))
+
+            uniq_vecs: torch.Tensor | None = None
+            for s_idx, pairs in by_shard.items():
+                t_key, fpath, _nr = self._shards[s_idx]
+                with safe_open(str(fpath), framework="pt", device="cpu") as sf:
+                    sl = sf.get_slice(t_key)
+                    dim = int(sl.get_shape()[-1])
+                    if uniq_vecs is None:
+                        uniq_vecs = torch.empty(
+                            (len(uniq_list), dim),
+                            dtype=self._dtype if self._dtype is not None else torch.float32,
+                            device="cpu",
+                        )
+                    for ui, local_row in pairs:
+                        vec = sl[local_row]
+                        if vec.is_floating_point() and self._dtype is not None:
+                            vec = vec.to(dtype=self._dtype)
+                        uniq_vecs[ui] = vec
+            if uniq_vecs is None:
+                return torch.empty(
+                    (*indices.shape, 0),
+                    dtype=self._dtype if self._dtype is not None else torch.float32,
+                    device="cpu",
+                )
+            return uniq_vecs.index_select(0, inv).reshape(*indices.shape, uniq_vecs.shape[-1])
+
+    return _DiskShardedEmbedding()
+
+
+def _find_sharded_weight_keys(
+    base_prefix: str, weight_map: dict[str, Path]
+) -> list[tuple[str, Path, int]]:
+    from safetensors import safe_open
+
+    pat = re.compile(rf"^{re.escape(base_prefix)}\.shard_(\d+)\.weight$")
+    matched: list[tuple[int, str, Path]] = []
+    for k, p in weight_map.items():
+        m = pat.match(k)
+        if m:
+            matched.append((int(m.group(1)), k, p))
+    if not matched:
+        return []
+    matched.sort(key=lambda item: item[0])
+    out: list[tuple[str, Path, int]] = []
+    by_file: dict[Path, list[tuple[int, str]]] = {}
+    for idx, (_s, k, p) in enumerate(matched):
+        by_file.setdefault(p, []).append((idx, k))
+    rows_by_idx: dict[int, int] = {}
+    for fpath, entries in by_file.items():
+        with safe_open(str(fpath), framework="pt", device="cpu") as sf:
+            for idx, k in entries:
+                rows_by_idx[idx] = int(sf.get_slice(k).get_shape()[0])
+    for idx, (_s, k, p) in enumerate(matched):
+        out.append((k, p, rows_by_idx[idx]))
+    return out
+
+
+def _load_stacked_expert_param_from_per_expert_keys(
+    full_k: str,
+    expected_shape: tuple[int, ...],
+    weight_map: dict[str, Path],
+    *,
+    device: str,
+    dtype,
+):
+    """Assemble a 3-D stacked expert param from per-expert 2-D ``.{e}.{gate,up,down}_proj.weight`` keys."""
+    import torch
+    from safetensors import safe_open
+
+    if len(expected_shape) != 3:
+        return None
+    n_exp = int(expected_shape[0])
+    if full_k.endswith(".gate_up_proj"):
+        stem = full_k[: -len(".gate_up_proj")]
+        g_keys = [f"{stem}.{e}.gate_proj.weight" for e in range(n_exp)]
+        u_keys = [f"{stem}.{e}.up_proj.weight" for e in range(n_exp)]
+        if not all(k in weight_map for k in g_keys) or not all(k in weight_map for k in u_keys):
+            return None
+        by_file: dict[Path, list[tuple[int, str, str]]] = {}
+        for e in range(n_exp):
+            by_file.setdefault(weight_map[g_keys[e]], []).append((e, "g", g_keys[e]))
+            by_file.setdefault(weight_map[u_keys[e]], []).append((e, "u", u_keys[e]))
+        gates: list[torch.Tensor | None] = [None] * n_exp
+        ups: list[torch.Tensor | None] = [None] * n_exp
+        for fpath, entries in by_file.items():
+            with safe_open(str(fpath), framework="pt", device="cpu") as sf:
+                for e, kind, k in entries:
+                    t = sf.get_tensor(k)
+                    if t.is_floating_point() and dtype is not None and t.dtype != torch.float32:
+                        t = t.to(dtype=dtype)
+                    if kind == "g":
+                        gates[e] = t
+                    else:
+                        ups[e] = t
+        stacked = torch.stack([torch.cat([gates[e], ups[e]], dim=0) for e in range(n_exp)], dim=0)
+        return stacked.to(device=device)
+
+    for suffix in (".down_proj", ".up_proj"):
+        if full_k.endswith(suffix):
+            stem = full_k[: -len(suffix)]
+            role = suffix[1:]
+            keys = [f"{stem}.{e}.{role}.weight" for e in range(n_exp)]
+            if not all(k in weight_map for k in keys):
+                return None
+            by_file_s: dict[Path, list[tuple[int, str]]] = {}
+            for e in range(n_exp):
+                by_file_s.setdefault(weight_map[keys[e]], []).append((e, keys[e]))
+            parts: list[torch.Tensor | None] = [None] * n_exp
+            for fpath, entries in by_file_s.items():
+                with safe_open(str(fpath), framework="pt", device="cpu") as sf:
+                    for e, k in entries:
+                        t = sf.get_tensor(k)
+                        if t.is_floating_point() and dtype is not None and t.dtype != torch.float32:
+                            t = t.to(dtype=dtype)
+                        parts[e] = t
+            return torch.stack(parts, dim=0).to(device=device)
+    return None
+
+
+def _materialize_module_from_safetensors(
+    mod,
+    mod_prefix: str,
+    weight_map: dict[str, Path],
+    *,
+    device: str,
+    dtype,
+) -> int:
+    """Stream parameters/buffers of a meta-initialized submodule directly from safetensors."""
+    import torch
+    from safetensors import safe_open
+
+    by_file: dict[Path, list[tuple[str, str, bool]]] = {}
+    sharded_embeddings: list[tuple[str, list[tuple[str, Path, int]]]] = []
+    stacked_experts_to_assemble: list[tuple[str, str, tuple[int, ...]]] = []
+    for pname, p in mod.named_parameters():
+        full_k = f"{mod_prefix}.{pname}" if mod_prefix else pname
+        fpath = weight_map.get(full_k)
+        if fpath is not None:
+            by_file.setdefault(fpath, []).append((pname, full_k, True))
+        elif pname.endswith(".weight"):
+            stem = full_k[: -len(".weight")]
+            shards = _find_sharded_weight_keys(stem, weight_map)
+            if shards:
+                sharded_embeddings.append((pname[: -len(".weight")], shards))
+        elif p.ndim == 3 and pname.endswith((".gate_up_proj", ".up_proj", ".down_proj")):
+            stacked_experts_to_assemble.append((pname, full_k, tuple(int(d) for d in p.shape)))
+    for bname, _b in mod.named_buffers():
+        full_k = f"{mod_prefix}.{bname}" if mod_prefix else bname
+        fpath = weight_map.get(full_k)
+        if fpath is not None:
+            by_file.setdefault(fpath, []).append((bname, full_k, False))
+
+    loaded = 0
+    for fpath, entries in by_file.items():
+        with safe_open(str(fpath), framework="pt", device="cpu") as sf:
+            for rel_name, full_k, is_param in entries:
+                t = sf.get_tensor(full_k)
+                if t.is_floating_point() and dtype is not None:
+                    # Keep FP32 state/norm weights in FP32 when source is FP32, cast BF16/FP16 to dtype.
+                    if t.dtype != torch.float32:
+                        t = t.to(dtype=dtype)
+                # Keep giant frozen n-gram tables on CPU so 41 GB PLE tables never touch GPU VRAM.
+                target_dev = "cpu" if "ngram_embedding" in rel_name else device
+                t = t.to(device=target_dev)
+                parts = rel_name.split(".")
+                parent = mod
+                for part in parts[:-1]:
+                    parent = getattr(parent, part)
+                leaf = parts[-1]
+                if is_param:
+                    parent._parameters[leaf] = torch.nn.Parameter(t, requires_grad=False)
+                else:
+                    parent._buffers[leaf] = t
+                loaded += 1
+
+    # Assemble 3-D stacked expert weights from per-expert 2-D safetensors keys (HF Qwen4/Qwen3.5 format).
+    for rel_name, full_k, shp in stacked_experts_to_assemble:
+        assembled = _load_stacked_expert_param_from_per_expert_keys(
+            full_k, shp, weight_map, device=device, dtype=dtype
+        )
+        if assembled is not None:
+            parts = rel_name.split(".")
+            parent = mod
+            for part in parts[:-1]:
+                parent = getattr(parent, part)
+            parent._parameters[parts[-1]] = torch.nn.Parameter(assembled, requires_grad=False)
+            loaded += int(shp[0])
+
+    # Attach disk-sharded read-only embedding proxy for sharded PLE n-gram tables.
+    for sub_path, shards in sharded_embeddings:
+        parts = sub_path.split(".")
+        parent = mod
+        for part in parts[:-1]:
+            parent = getattr(parent, part)
+        setattr(parent, parts[-1], _make_disk_sharded_embedding(shards, dtype=dtype))
+        loaded += len(shards)
+
+    # Materialize any remaining non-persistent buffers still on meta
+    for bname, b in list(mod.named_buffers()):
+        if b is not None and b.device.type == "meta":
+            parts = bname.split(".")
+            parent = mod
+            for part in parts[:-1]:
+                parent = getattr(parent, part)
+            parent._buffers[parts[-1]] = torch.zeros(b.shape, dtype=b.dtype, device=device)
+    return loaded
+
+
+def _release_module_to_meta(mod) -> None:
+    import torch
+
+    for pname, p in list(mod.named_parameters()):
+        if p is not None and p.device.type != "meta":
+            parts = pname.split(".")
+            parent = mod
+            for part in parts[:-1]:
+                parent = getattr(parent, part)
+            parent._parameters[parts[-1]] = torch.nn.Parameter(
+                torch.empty(p.shape, dtype=p.dtype, device="meta"), requires_grad=False
+            )
+
+
+def _is_vlm_config_dict(cfg_dict: dict | None) -> bool:
+    if not isinstance(cfg_dict, dict):
+        return False
+    archs = cfg_dict.get("architectures") or []
+    if any(isinstance(a, str) and "ConditionalGeneration" in a for a in archs):
+        return True
+    mt = str(cfg_dict.get("model_type") or "").lower()
+    return mt in ("qwen3_5", "qwen4_moe", "qwen4_exp") and isinstance(
+        cfg_dict.get("text_config"), dict
+    )
+
+
+def _build_hf_model_for_capture(
+    hf_dir: str | Path,
+    *,
+    dtype,
+    trust_remote_code: bool,
+) -> tuple[object, dict[str, Path] | None]:
+    """Load HF model for capture, preferring meta-init + safetensors streaming when local."""
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    hf_path = Path(hf_dir)
+    raw_cfg: dict | None = None
+    cfg_file = hf_path / "config.json"
+    if cfg_file.is_file():
+        raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        mt = str(raw_cfg.get("model_type") or "")
+        if mt == "qwen4_moe" and not trust_remote_code:
+            try:
+                import transformers
+                from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+
+                if mt not in CONFIG_MAPPING_NAMES:
+                    raise RuntimeError(
+                        f"Installed transformers=={transformers.__version__} does not register "
+                        "model_type='qwen4_moe'. Upgrade to transformers>=5.26.0 (or a compatible "
+                        "build registering qwen4_moe) before running hout_diag --capture on "
+                        "Qwen4-35B-A3B."
+                    )
+            except ImportError:
+                pass
+
+    prefer_vlm = _is_vlm_config_dict(raw_cfg)
+    weight_map = _load_local_safetensors_weight_map(hf_path)
+
+    # Prefer 1-layer-at-a-time streaming on meta device for local safetensors checkpoints
+    # so 55-114 GB BF16 models never materialize full weights in host RAM.
+    if weight_map is not None and cfg_file.is_file():
+        try:
+            from transformers import AutoConfig, AutoModelForImageTextToText
+        except ImportError:
+            AutoConfig = None  # type: ignore[assignment]
+            AutoModelForImageTextToText = None  # type: ignore[assignment]
+        if AutoConfig is not None:
+            cfg = AutoConfig.from_pretrained(  # nosec B615
+                str(hf_dir), trust_remote_code=bool(trust_remote_code)
+            )
+            cls_order = (
+                (AutoModelForImageTextToText, AutoModelForCausalLM)
+                if (prefer_vlm and AutoModelForImageTextToText is not None)
+                else (
+                    (AutoModelForCausalLM, AutoModelForImageTextToText)
+                    if AutoModelForImageTextToText is not None
+                    else (AutoModelForCausalLM,)
+                )
+            )
+            last_err: Exception | None = None
+            for auto_cls in cls_order:
+                try:
+                    with torch.device("meta"):
+                        model = auto_cls.from_config(cfg, trust_remote_code=bool(trust_remote_code))
+                    return model, weight_map
+                except ValueError as exc:
+                    last_err = exc
+            if last_err is not None:
+                raise last_err
+
+    load_kwargs = {
+        "dtype": dtype,
+        "device_map": "cpu",
+        "low_cpu_mem_usage": True,
+        "trust_remote_code": bool(trust_remote_code),
+    }
+    if prefer_vlm:
+        from transformers import AutoModelForImageTextToText
+
+        try:
+            return (
+                AutoModelForImageTextToText.from_pretrained(  # nosec B615
+                    str(hf_dir), **load_kwargs
+                ),
+                None,
+            )
+        except ValueError:
+            return (
+                AutoModelForCausalLM.from_pretrained(  # nosec B615
+                    str(hf_dir), **load_kwargs
+                ),
+                None,
+            )
+    try:
+        return (
+            AutoModelForCausalLM.from_pretrained(str(hf_dir), **load_kwargs),  # nosec B615
+            None,
+        )
+    except ValueError:
+        from transformers import AutoModelForImageTextToText
+
+        return (
+            AutoModelForImageTextToText.from_pretrained(  # nosec B615
+                str(hf_dir), **load_kwargs
+            ),
+            None,
+        )
+
+
+def _compute_causal_mask_4d(seq_len: int, device, dtype):
+    import torch
+
+    mask = torch.zeros((1, 1, seq_len, seq_len), dtype=dtype, device=device)
+    if seq_len > 1:
+        upper = torch.triu(
+            torch.ones((seq_len, seq_len), dtype=torch.bool, device=device), diagonal=1
+        )
+        mask = mask.masked_fill(upper.unsqueeze(0).unsqueeze(0), torch.finfo(dtype).min)
+    return mask
+
+
+def _compute_position_embeddings(rotary_emb, x_sample, seq_len: int, device, dtype):
+    import torch
+
+    # Detect 3-D MRoPE (Qwen3.5 / Qwen4) vs standard 2-D RoPE
+    pos_2d = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
+    pos_3d = pos_2d.unsqueeze(0).expand(3, -1, -1)
+    with torch.no_grad():
+        try:
+            pos_emb = rotary_emb(x_sample, pos_3d)
+            return pos_emb, pos_3d
+        except (RuntimeError, ValueError, IndexError):
+            pos_emb = rotary_emb(x_sample, pos_2d)
+            return pos_emb, pos_2d
+
+
 def capture_hout_diag_from_hf(
     hf_dir: str | Path,
     cal_data: str | Path,
@@ -1059,27 +1627,15 @@ def capture_hout_diag_from_hf(
 
     dev_str = str(device)
     is_cpu = dev_str == "cpu"
+    dtype = torch.bfloat16 if dev_str.startswith("cuda") else torch.float32
 
+    weight_map: dict[str, Path] | None = None
     if model_loader is not None:
         model = model_loader(hf_dir, trust_remote_code=bool(trust_remote_code))
     else:
-        from transformers import AutoModelForCausalLM
-
-        dtype = torch.bfloat16 if dev_str.startswith("cuda") else torch.float32
-        load_kwargs = {
-            "dtype": dtype,
-            "device_map": "cpu",
-            "low_cpu_mem_usage": True,
-            "trust_remote_code": bool(trust_remote_code),
-        }
-        try:
-            model = AutoModelForCausalLM.from_pretrained(str(hf_dir), **load_kwargs)  # nosec B615
-        except ValueError:
-            from transformers import AutoModelForImageTextToText
-
-            model = AutoModelForImageTextToText.from_pretrained(  # nosec B615
-                str(hf_dir), **load_kwargs
-            )
+        model, weight_map = _build_hf_model_for_capture(
+            hf_dir, dtype=dtype, trust_remote_code=bool(trust_remote_code)
+        )
 
     from . import fp32_state
 
@@ -1090,54 +1646,136 @@ def capture_hout_diag_from_hf(
 
     embed, layers, final_norm, lm_head, layer_prefixes = _resolve_hf_model_parts(model)
     layer_list = list(layers)
-    rotary_emb = _find_first_attr(
-        (
-            getattr(getattr(model, "model", None), "language_model", None),
-            getattr(model, "model", None),
-            getattr(getattr(model, "language_model", None), "backbone", None),
-            getattr(model, "language_model", None),
-            getattr(model, "backbone", None),
-            model,
-        ),
-        ("rotary_emb",),
+    search_bases = (
+        getattr(getattr(model, "model", None), "language_model", None),
+        getattr(model, "model", None),
+        getattr(getattr(model, "language_model", None), "backbone", None),
+        getattr(model, "language_model", None),
+        getattr(model, "backbone", None),
+        model,
     )
+    rotary_emb = _find_first_attr(search_bases, ("rotary_emb",))
+    hyper_mixer = _find_first_attr(search_bases, ("hyper_connection_mixer",))
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg)
+    hc_count = int(getattr(text_cfg, "hc_count", 1) or 1)
+
+    # Derive prefix of base model for streaming non-layer components (embed_tokens, norm, mixer, lm_head)
+    base_prefix = (
+        layer_prefixes[0].rsplit(".layers.", 1)[0] if ".layers." in layer_prefixes[0] else ""
+    )
+    if weight_map is not None:
+        embed_pfx = f"{base_prefix}.embed_tokens" if base_prefix else "embed_tokens"
+        if f"{embed_pfx}.weight" not in weight_map:
+            for cand_k in weight_map:
+                if cand_k.endswith("embed_tokens.weight") or cand_k.endswith("embeddings.weight"):
+                    embed_pfx = cand_k.rsplit(".", 1)[0]
+                    break
+        _materialize_module_from_safetensors(
+            embed, embed_pfx, weight_map, device="cpu", dtype=dtype
+        )
+        if rotary_emb is not None and any(b.device.type == "meta" for b in rotary_emb.buffers()):
+            # Re-instantiate rotary_emb on CPU so inv_freq buffers have exact trigonometric values.
+            rotary_emb = type(rotary_emb)(config=text_cfg)
 
     with torch.no_grad():
-        inputs = [embed(row.unsqueeze(0)).detach().cpu() for row in token_rows]
+        inputs = []
+        for row in token_rows:
+            h_emb = embed(row.unsqueeze(0)).detach().cpu()
+            if hc_count > 1:
+                h_emb = h_emb.repeat(1, 1, hc_count)
+            inputs.append(h_emb)
+    if weight_map is not None and not isinstance(lm_head, _TiedLMHead):
+        _release_module_to_meta(embed)
 
     head_state = {"on_device": False}
+    lm_head_prefix = "lm_head"
+    if weight_map is not None and "lm_head.weight" not in weight_map:
+        for cand_k in weight_map:
+            if cand_k.endswith("lm_head.weight"):
+                lm_head_prefix = cand_k.rsplit(".", 1)[0]
+                break
 
     def _ensure_head_on_device() -> None:
-        if is_cpu or head_state["on_device"]:
+        if head_state["on_device"]:
             return
-        if final_norm is not None:
-            final_norm.to(dev_str)
-        lm_head.to(dev_str)
+        if weight_map is not None:
+            if hyper_mixer is not None:
+                _materialize_module_from_safetensors(
+                    hyper_mixer,
+                    f"{base_prefix}.hyper_connection_mixer"
+                    if base_prefix
+                    else "hyper_connection_mixer",
+                    weight_map,
+                    device=dev_str,
+                    dtype=dtype,
+                )
+            if final_norm is not None:
+                _materialize_module_from_safetensors(
+                    final_norm,
+                    f"{base_prefix}.norm" if base_prefix else "norm",
+                    weight_map,
+                    device=dev_str,
+                    dtype=dtype,
+                )
+            if isinstance(lm_head, _TiedLMHead):
+                lm_head.to(dev_str)
+            else:
+                _materialize_module_from_safetensors(
+                    lm_head, lm_head_prefix, weight_map, device=dev_str, dtype=dtype
+                )
+        elif not is_cpu:
+            if hyper_mixer is not None:
+                hyper_mixer.to(dev_str)
+            if final_norm is not None:
+                final_norm.to(dev_str)
+            lm_head.to(dev_str)
         head_state["on_device"] = True
 
     def _offload_head() -> None:
-        if is_cpu or not head_state["on_device"]:
+        if not head_state["on_device"]:
             return
-        if final_norm is not None:
-            final_norm.to("cpu")
-        lm_head.to("cpu")
+        if weight_map is not None:
+            if hyper_mixer is not None:
+                _release_module_to_meta(hyper_mixer)
+            if final_norm is not None:
+                _release_module_to_meta(final_norm)
+            if isinstance(lm_head, _TiedLMHead):
+                if not is_cpu:
+                    lm_head.to("cpu")
+            else:
+                _release_module_to_meta(lm_head)
+        elif not is_cpu:
+            if hyper_mixer is not None:
+                hyper_mixer.to("cpu")
+            if final_norm is not None:
+                final_norm.to("cpu")
+            lm_head.to("cpu")
         head_state["on_device"] = False
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def _load_layer(_l_idx: int, layer, dev: str) -> None:
-        if str(dev) == "cpu":
-            return
+    def _load_layer(l_idx: int, layer, dev: str) -> None:
         _offload_head()
-        layer.to(dev)
+        if weight_map is not None:
+            _materialize_module_from_safetensors(
+                layer, layer_prefixes[l_idx], weight_map, device=str(dev), dtype=dtype
+            )
+        elif str(dev) != "cpu":
+            layer.to(dev)
 
     def _unload_layer(_l_idx: int, layer) -> None:
-        if is_cpu:
-            return
-        layer.to("cpu")
+        if weight_map is not None:
+            _release_module_to_meta(layer)
+        elif not is_cpu:
+            layer.to("cpu")
 
     sig_cache: dict[int, set[str]] = {}
+    row_state = {"idx": 0}
+
+    def _set_row_context(r_idx: int) -> None:
+        row_state["idx"] = int(r_idx)
 
     def _layer_forward(l_idx: int, layer, x_dev):
         params = sig_cache.get(l_idx)
@@ -1145,19 +1783,45 @@ def capture_hout_diag_from_hf(
             params = set(inspect.signature(layer.forward).parameters.keys())
             sig_cache[l_idx] = params
         kwargs: dict = {}
+        seq_t = int(x_dev.shape[1])
         pos_ids = None
-        if "position_ids" in params or ("position_embeddings" in params and rotary_emb is not None):
-            pos_ids = torch.arange(x_dev.shape[1], device=x_dev.device, dtype=torch.long).unsqueeze(
-                0
-            )
-        if "position_ids" in params:
-            kwargs["position_ids"] = pos_ids
         if "position_embeddings" in params and rotary_emb is not None:
-            with torch.no_grad():
-                pos_emb = rotary_emb(x_dev.detach().cpu(), pos_ids.cpu())
+            x_ref = (
+                x_dev.detach().cpu()[..., : int(getattr(text_cfg, "hidden_size", x_dev.shape[-1]))]
+                if hc_count > 1
+                else x_dev.detach().cpu()
+            )
+            pos_emb, pos_ids_cpu = _compute_position_embeddings(
+                rotary_emb, x_ref, seq_t, torch.device("cpu"), x_dev.dtype
+            )
             if isinstance(pos_emb, (tuple, list)):
                 pos_emb = tuple(t.to(device=x_dev.device, dtype=x_dev.dtype) for t in pos_emb)
             kwargs["position_embeddings"] = pos_emb
+            pos_ids = pos_ids_cpu.to(device=x_dev.device)
+        elif "position_ids" in params:
+            pos_ids = torch.arange(seq_t, device=x_dev.device, dtype=torch.long).unsqueeze(0)
+        if "position_ids" in params and pos_ids is not None:
+            kwargs["position_ids"] = pos_ids
+        if "attention_mask" in params:
+            is_linear_layer = getattr(layer, "layer_type", None) == "linear_attention" or hasattr(
+                layer, "linear_attn"
+            )
+            if is_linear_layer:
+                # 2-D all-ones valid mask for linear/GDN layers; full causal 4-D mask for attention.
+                kwargs["attention_mask"] = (
+                    _compute_causal_mask_4d(seq_t, x_dev.device, x_dev.dtype)
+                    if "conv_mask" in params
+                    else None
+                )
+            else:
+                kwargs["attention_mask"] = _compute_causal_mask_4d(seq_t, x_dev.device, x_dev.dtype)
+        if "conv_mask" in params:
+            kwargs["conv_mask"] = None
+        if "ple_input_ids" in params:
+            cur_toks = token_rows[row_state["idx"]]
+            kwargs["ple_input_ids"] = cur_toks.unsqueeze(0).to(
+                device=x_dev.device, dtype=torch.long
+            )
         if "use_cache" in params:
             kwargs["use_cache"] = False
         out = layer(x_dev, **kwargs)
@@ -1171,7 +1835,8 @@ def capture_hout_diag_from_hf(
 
     def _lm_head_fn(h_chunk):
         _ensure_head_on_device()
-        h = final_norm(h_chunk) if final_norm is not None else h_chunk
+        h = hyper_mixer(h_chunk) if hyper_mixer is not None else h_chunk
+        h = final_norm(h) if final_norm is not None else h
         return lm_head(h)
 
     gen_device = dev_str if dev_str.startswith("cuda") else "cpu"
@@ -1193,6 +1858,9 @@ def capture_hout_diag_from_hf(
             load_fn=_load_layer,
             layer_forward_fn=_layer_forward,
             generator=generator,
+            capture_lm_head=True,
+            lm_head_key="lm_head",
+            row_context_fn=_set_row_context,
         )
     finally:
         _offload_head()

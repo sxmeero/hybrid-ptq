@@ -181,6 +181,9 @@ jobs:
           for cmd in compile calibrate convert recover export eval inspect-hf build-calib verify-docs qa; do
             /tmp/wheel-check-venv/bin/hybrid-ptq "$cmd" --help
           done
+          for cmd in convert recover export eval; do
+            /tmp/wheel-check-venv/bin/hybrid-ptq "$cmd" --family qwen4_moe --help
+          done
           /tmp/wheel-check-venv/bin/hybrid-ptq verify-docs --repo-root "$REPO_ROOT"
           /tmp/wheel-check-venv/bin/python -m hybrid_ptq.core.hout_diag --dry-run > /dev/null
           /tmp/wheel-check-venv/bin/hybrid-ptq compile --geometry-27b --resident-budget-gb 8.44 \

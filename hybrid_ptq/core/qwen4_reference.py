@@ -20,7 +20,11 @@ import time
 from pathlib import Path
 
 import numpy as np
-import torch
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - minimal CPU wheel install without torch
+    torch = None  # type: ignore[assignment]
 
 from .atomic_io import _fsync_path, atomic_write_bytes, atomic_write_text
 from .kld_utils import mask_padded_vocab

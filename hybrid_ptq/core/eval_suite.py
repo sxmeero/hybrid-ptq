@@ -748,10 +748,16 @@ def _golden_valid_vocab(
     if meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            vv = meta.get("valid_vocab")
-            return int(vv) if vv is not None else None
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(f"corrupt or unreadable golden metadata {meta_path}: {exc}") from exc
+        if not isinstance(meta, dict):
+            raise ValueError(f"invalid golden metadata {meta_path}: expected JSON object")
+        vv = meta.get("valid_vocab")
+        if vv is None:
             return None
+        if isinstance(vv, bool):
+            raise ValueError(f"invalid valid_vocab in {meta_path}: {vv!r}")
+        return int(vv)
     return None
 
 

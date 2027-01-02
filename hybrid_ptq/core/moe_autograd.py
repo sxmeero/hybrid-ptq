@@ -20,9 +20,18 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover - minimal CPU wheel install without torch
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+_AutogradFunction = torch.autograd.Function if torch is not None else object
+_NNModule = nn.Module if nn is not None else object
+_no_grad = torch.no_grad() if torch is not None else (lambda fn: fn)
 
 __all__ = [
     "BucketedReconstructMoEFunction",
@@ -261,7 +270,7 @@ def _acc_dtype_for(dtype: torch.dtype) -> torch.dtype:
     return torch.float64 if dtype == torch.float64 else torch.float32
 
 
-class BucketedReconstructMoEFunction(torch.autograd.Function):
+class BucketedReconstructMoEFunction(_AutogradFunction):
     """Exact tiled-reconstruction, power-of-2 bucketed ``torch.bmm`` MoE autograd function.
 
     Saves only unpadded packed tensors across forward->backward and reconstructs per-tile
@@ -851,7 +860,7 @@ def _extract_svh_bank(mods: nn.ModuleList, expected_dim: int) -> torch.Tensor:
     return torch.stack(rows, dim=0)
 
 
-class RoutedMoEEXL3Bank(nn.Module):
+class RoutedMoEEXL3Bank(_NNModule):
     """High-level routed MoE bank backed by per-expert EXL3 or Linear modules.
 
     Manages packed ``[E, out_dim]`` FP32 master ``svh_*`` parameters synced with
@@ -933,7 +942,7 @@ class RoutedMoEEXL3Bank(nn.Module):
                     for p in mod.parameters():
                         p.requires_grad_(False)
 
-    @torch.no_grad()
+    @_no_grad
     def sync_svh_to_experts(self) -> int:
         """Copy packed ``svh_*`` masters back into per-expert ``.svh`` parameters."""
         pairs = ((self.gates, self.svh_gate), (self.ups, self.svh_up), (self.downs, self.svh_down))
@@ -948,7 +957,7 @@ class RoutedMoEEXL3Bank(nn.Module):
                     synced += 1
         return synced
 
-    @torch.no_grad()
+    @_no_grad
     def sync_svh_from_experts(self) -> int:
         """Copy per-expert ``.svh`` parameters into packed ``svh_*`` masters."""
         pairs = ((self.gates, self.svh_gate), (self.ups, self.svh_up), (self.downs, self.svh_down))
@@ -1001,7 +1010,7 @@ class RoutedMoEEXL3Bank(nn.Module):
         return out2d.reshape(orig_shape) if hidden_states.dim() == 3 else out2d
 
 
-class LatentMoEWrapper(nn.Module):
+class LatentMoEWrapper(_NNModule):
     """Wrapper applying ``fc1_latent_proj -> RoutedMoEEXL3Bank -> fc2_latent_proj``."""
 
     def __init__(
@@ -1188,7 +1197,7 @@ class SparseMaskedExpertAdamW:
                 "step_e": entry_step_e,
             }
 
-    @torch.no_grad()
+    @_no_grad
     def _select_active_indices(
         self, expert_hits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1208,7 +1217,7 @@ class SparseMaskedExpertAdamW:
             active_expert_ids = active_tracked_idx
         return active_expert_ids, active_tracked_idx
 
-    @torch.no_grad()
+    @_no_grad
     def has_finite_active_grads(self, expert_hits: torch.Tensor) -> bool:
         """Pre-check whether all eligible active expert gradients (including anchor L2) are finite."""
         active_expert_ids, active_tracked_idx = self._select_active_indices(expert_hits)
@@ -1233,7 +1242,7 @@ class SparseMaskedExpertAdamW:
             sq_norm += float(g_act.pow(2).sum().item())
         return math.isfinite(sq_norm)
 
-    @torch.no_grad()
+    @_no_grad
     def step(
         self,
         expert_hits: torch.Tensor,
