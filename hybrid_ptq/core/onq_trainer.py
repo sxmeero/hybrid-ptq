@@ -282,8 +282,8 @@ def dynamic_kl_from_logits(
         p_tail = teacher_tail.float().to(dev).clamp_min(0.0)
     logq_t = log_q_full.gather(1, t_idx)
     q_t = logq_t.exp()
+    v_eff = min(int(v), int(valid_vocab)) if valid_vocab is not None else int(v)
     if student_topk and student_topk > 0:
-        v_eff = min(int(v), int(valid_vocab)) if valid_vocab is not None else int(v)
         k_s = min(int(student_topk), max(v_eff, 1))
         s_logq, s_idx = torch.topk(log_q_full, k=k_s, dim=-1)
         dup = (s_idx.unsqueeze(-1) == t_idx.unsqueeze(1)).any(dim=-1)
@@ -309,8 +309,13 @@ def dynamic_kl_from_logits(
     else:
         p_tail_rem = p_tail
         p, log_p, q, log_q = p_t, t_logp, q_t, logq_t
-    q_sum = q.sum(dim=1)
-    q_tail = (1.0 - q_sum).clamp_min(0.0)
+    q_sum = q.double().sum(dim=1)
+    q_tail = (1.0 - q_sum).clamp_min(0.0).to(q.dtype)
+    if t_idx.shape[1] >= v_eff:
+        p_tail_rem = torch.zeros_like(p_tail_rem)
+        q_tail = torch.zeros_like(q_tail)
+    else:
+        q_tail = torch.where((p_tail_rem == 0) & (q_tail < 1e-5), torch.zeros_like(q_tail), q_tail)
     log_p_tail = torch.where(
         p_tail_rem > 0,
         torch.log(p_tail_rem.clamp_min(tiny)),
