@@ -265,7 +265,7 @@ def _resolve_ngram_params(exl3_dir: str | Path, text_cfg=None) -> dict:
     if cfg_path.is_file():
         try:
             raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError):
             raw_cfg = {}
     tc = raw_cfg.get("text_config") if isinstance(raw_cfg.get("text_config"), dict) else raw_cfg
 
@@ -961,7 +961,7 @@ def run_recovery_qwen4(args) -> dict:
     stock_logits_path = os.path.join(args.work_dir, "parity_stock_logits.pt")
     atomic_torch_save(probe_ids, probe_ids_path)
     log(f"running stock ExLlamaV3 parity probe ({probe_ids.numel()} tokens) in subprocess")
-    subprocess.check_call(
+    subprocess.check_call(  # noqa: S603
         [
             sys.executable,
             "-c",
@@ -1182,7 +1182,7 @@ def run_recovery_qwen4(args) -> dict:
                 f"stock load verify ok: forward_ok={ver.get('forward_ok')} "
                 f"recurrent={ver.get('recurrent_dtype')} layers={ver.get('recurrent_state_layers')}"
             )
-        except Exception as e:
+        except (OSError, RuntimeError, ValueError, KeyError, ImportError) as e:
             log(f"ERROR: export/verify failed: {e}")
             gate_res["stock_load_verify"] = {"error": str(e)}
             gate_res["passed"] = False
@@ -1235,7 +1235,7 @@ def main(argv: list[str] | None = None) -> int:
     if prior_path.exists():
         try:
             rec_prior = load_prior(prior_path).get("recovery", {})
-        except Exception:
+        except (OSError, ValueError, KeyError):
             rec_prior = {}
     rec_gate = rec_prior.get("gate", {}) if isinstance(rec_prior, dict) else {}
     ap = argparse.ArgumentParser(description="Qwen4 stabilized frozen-trellis OnQ recovery")

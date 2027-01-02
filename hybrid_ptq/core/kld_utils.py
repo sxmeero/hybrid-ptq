@@ -34,7 +34,7 @@ def resolve_valid_vocab(
     if tokenizer is not None:
         try:
             v_tok = int(len(tokenizer))
-        except Exception:
+        except (TypeError, ValueError, RuntimeError):
             v_tok = None
     if v_tok is None and isinstance(model_dir_or_cfg, dict):
         tc = (

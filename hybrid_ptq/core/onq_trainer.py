@@ -773,7 +773,9 @@ def build_student_27b(
     )
 
     t0 = time.time()
-    cfg = AutoConfig.from_pretrained(hf_dir, trust_remote_code=bool(trust_remote_code))
+    cfg = AutoConfig.from_pretrained(  # nosec B615
+        hf_dir, trust_remote_code=bool(trust_remote_code)
+    )
     with torch.device("meta"):
         student = AutoModelForCausalLM.from_config(cfg, dtype=torch.float16)
     log(
@@ -954,7 +956,7 @@ class BalancedSampler:
     def __init__(self, segments, weights=None, seed=0):
         if not segments:
             raise ValueError("BalancedSampler requires at least one segment")
-        self.rng = random.Random(seed)
+        self.rng = random.Random(seed)  # noqa: S311
         self.by_dom = defaultdict(list)
         for s in segments:
             self.by_dom[s["domain"]].append(s)
@@ -1639,7 +1641,7 @@ def run_recovery(args) -> dict:
                 f"stock load verify ok: forward_ok={ver.get('forward_ok')} "
                 f"recurrent={ver.get('recurrent_dtype')}"
             )
-        except Exception as e:
+        except (OSError, RuntimeError, ValueError, KeyError, ImportError) as e:
             log(f"ERROR: export/verify failed: {e}")
             gate_res["stock_load_verify"] = {"error": str(e)}
             gate_res["passed"] = False
@@ -1694,7 +1696,7 @@ def main(argv: list[str] | None = None) -> int:
     if prior_path.exists():
         try:
             rec_prior = load_prior(prior_path).get("recovery", {})
-        except Exception:
+        except (OSError, ValueError, KeyError):
             rec_prior = {}
     ap = argparse.ArgumentParser(description="Stabilized frozen-trellis OnQ recovery")
     ap.add_argument("--hf-dir", required=True)
