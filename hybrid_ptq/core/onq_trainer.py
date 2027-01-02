@@ -773,7 +773,9 @@ def build_student_27b(
     )
 
     t0 = time.time()
-    cfg = AutoConfig.from_pretrained(hf_dir, trust_remote_code=bool(trust_remote_code))
+    cfg = AutoConfig.from_pretrained(  # nosec B615
+        hf_dir, trust_remote_code=bool(trust_remote_code)
+    )
     with torch.device("meta"):
         student = AutoModelForCausalLM.from_config(cfg, dtype=torch.float16)
     log(

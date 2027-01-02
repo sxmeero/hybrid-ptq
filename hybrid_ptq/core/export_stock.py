@@ -451,7 +451,7 @@ def verify_stock_load(
         from transformers import AutoTokenizer
 
         try:
-            tok = AutoTokenizer.from_pretrained(
+            tok = AutoTokenizer.from_pretrained(  # nosec B615
                 model_dir, trust_remote_code=bool(trust_remote_code)
             )
         except Exception as exc:

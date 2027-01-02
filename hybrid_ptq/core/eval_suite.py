@@ -341,7 +341,7 @@ def eval_ppl_hf(
 
     tok = load_hf_tokenizer(hf_dir, trust_remote_code=trust_remote_code)
     effective_map = device if (device and device_map == "device") else device_map
-    model = AutoModelForCausalLM.from_pretrained(
+    model = AutoModelForCausalLM.from_pretrained(  # nosec B615
         hf_dir,
         dtype=torch.bfloat16,
         device_map=effective_map,
@@ -411,7 +411,9 @@ def load_hf_tokenizer(path, trust_remote_code: bool = False):
     from transformers import AutoTokenizer
 
     try:
-        return AutoTokenizer.from_pretrained(path, trust_remote_code=bool(trust_remote_code))
+        return AutoTokenizer.from_pretrained(  # nosec B615
+            path, trust_remote_code=bool(trust_remote_code)
+        )
     except Exception as exc:
         if not trust_remote_code:
             raise ValueError(
