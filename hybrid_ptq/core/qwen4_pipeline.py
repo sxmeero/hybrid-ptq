@@ -29,14 +29,13 @@ import inspect
 import json
 import math
 import os
-import shutil
 import tempfile
 import time
 from pathlib import Path
 
 import torch
 
-from .atomic_io import atomic_torch_save, atomic_write_text
+from .atomic_io import atomic_save_file, atomic_torch_save, atomic_write_text, safe_rmtree
 from .export_stock import analyze_exl3
 
 EXPECTED_EXLLAMAV3 = "1.7.6"
@@ -88,6 +87,7 @@ def validate_qwen4_convert_args(
     vision_bits: float,
     ngram_bits: int,
     codebook: str = "mul1",
+    allow_below_floor: bool = False,
 ) -> None:
     if codebook != "mul1":
         raise ValueError(f"only stock mul1 codebook allowed, got {codebook!r}")
@@ -96,8 +96,10 @@ def validate_qwen4_convert_args(
     mb = float(mtp_bits)
     eb = float(embed_bits)
     vb = float(vision_bits)
+    if isinstance(ngram_bits, bool):
+        raise ValueError(f"PLE n-gram bits must be an integer in [1, 8], got {ngram_bits!r}")
     nb = float(ngram_bits)
-    if not math.isfinite(hb) or hb < 6.0 - 1e-9:
+    if not math.isfinite(hb) or hb <= 0.0 or (not allow_below_floor and hb < 6.0 - 1e-9):
         raise ValueError(f"lm_head floor violated: -hb {head_bits} < 6")
     if not math.isfinite(eb) or abs(eb - 16.0) > 1e-9:
         raise ValueError(f"embed must be host BF16 (-eb 16), got {embed_bits}")
@@ -105,13 +107,31 @@ def validate_qwen4_convert_args(
         raise ValueError(f"MTP floor violated: -mb {mtp_bits} < 5")
     if not math.isfinite(vb) or abs(vb - 6.0) > 1e-9:
         raise ValueError(f"vision must be 6-bit offloaded (-vb 6), got {vision_bits}")
-    if not math.isfinite(nb) or int(nb) != 8 or abs(nb - 8.0) > 1e-9:
-        raise ValueError(f"PLE n-gram sidecar must be -ngb 8, got {ngram_bits}")
+    if not math.isfinite(nb) or abs(nb - round(nb)) > 1e-9 or not (1 <= int(round(nb)) <= 8):
+        raise ValueError(f"PLE n-gram sidecar -ngb must be an integer in [1, 8], got {ngram_bits}")
     if not math.isfinite(bf) or bf <= 0.0:
         raise ValueError(f"invalid trunk bits {bits}")
 
 
-def _ngram_file_ok(path: Path, expected_prefix: str) -> bool:
+def _expected_ngram_prefix_from_config(hf_dir: str | Path) -> str:
+    """Derive 0-indexed PLE n-gram prefix from config.json (ple_layer_ids[0] - 1)."""
+    default_idx = 1
+    cfg_path = Path(hf_dir) / "config.json"
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            tc = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
+            ple_ids = tc.get("ple_layer_ids") if isinstance(tc, dict) else None
+            if isinstance(ple_ids, list) and ple_ids:
+                idx = int(ple_ids[0]) - 1
+                if idx >= 0:
+                    default_idx = idx
+        except Exception:
+            pass
+    return f"model.language_model.layers.{default_idx}.ple.ple_embedding.ngram_embedding"
+
+
+def _ngram_file_ok(path: Path, expected_prefix: str, expected_bits: int = 8) -> bool:
     if not path.exists():
         return False
     st_size = path.stat().st_size
@@ -126,7 +146,7 @@ def _ngram_file_ok(path: Path, expected_prefix: str) -> bool:
                 return False
             hdr = json.loads(f.read(hlen))
         md = hdr.get("__metadata__", {})
-        if md.get("format") != "exl3_ngram_trellis" or int(md.get("K", 0)) != 8:
+        if md.get("format") != "exl3_ngram_trellis" or int(md.get("K", 0)) != int(expected_bits):
             return False
         max_offset = 0
         for k, v in hdr.items():
@@ -146,14 +166,25 @@ def _ngram_file_ok(path: Path, expected_prefix: str) -> bool:
 
 
 def prepare_ngram_file(
-    hf_dir: str, out_dir: str, ngram_bits: int = 8, device: int = 0, force: bool = False
+    hf_dir: str,
+    out_dir: str,
+    ngram_bits: int = 8,
+    device: int = 0,
+    force: bool = False,
+    cs_search: int | None = None,
 ) -> str:
-    """Quantize the PLE n-gram sidecar at 8-bit into out_dir/ngram_embedding.safetensors."""
+    """Quantize the PLE n-gram sidecar at ``ngram_bits`` into out_dir/ngram_embedding.safetensors."""
+    if isinstance(ngram_bits, bool) or not (1 <= int(ngram_bits) <= 8):
+        raise ValueError(f"ngram_bits must be an integer in [1, 8], got {ngram_bits!r}")
+    nb = int(ngram_bits)
     os.makedirs(out_dir, exist_ok=True)
     out_path = Path(out_dir) / "ngram_embedding.safetensors"
-    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
-    if not force and _ngram_file_ok(out_path, prefix):
-        log(f"reusing existing n-gram sidecar {out_path} ({out_path.stat().st_size / 1e9:.2f} GB)")
+    prefix = _expected_ngram_prefix_from_config(hf_dir)
+    if not force and _ngram_file_ok(out_path, prefix, expected_bits=nb):
+        log(
+            f"reusing existing {nb}-bit n-gram sidecar {out_path} "
+            f"({out_path.stat().st_size / 1e9:.2f} GB)"
+        )
         return str(out_path)
 
     from exllamav3 import Config, Model
@@ -172,19 +203,27 @@ def prepare_ngram_file(
                 ngram_modules.append(m.key)
     if not ngram_modules:
         raise RuntimeError(f"no NGramEmbedding module found in {hf_dir}")
+    discovered_prefix = ngram_modules[0]
     if force and out_path.exists():
         out_path.unlink()
-    log(f"quantizing PLE n-gram table {ngram_modules} at K={ngram_bits} -> {out_path}")
+    eff_cs_search = int(cs_search) if cs_search is not None else (5 if nb <= 6 else 1)
+    log(
+        f"quantizing PLE n-gram table {ngram_modules} at K={nb} "
+        f"(cs_search={eff_cs_search}) -> {out_path}"
+    )
     args = {
         "out_dir": out_dir,
-        "ngram_bits": int(ngram_bits),
+        "ngram_bits": nb,
         "ngram_file": None,
         "devices": str(int(device)),
         "bits": 2.5,
+        "cs_search": eff_cs_search,
     }
     prepare_ngram_table_for_conversion(args, config, model)
-    if not _ngram_file_ok(out_path, prefix):
-        raise RuntimeError(f"n-gram quantization did not produce expected table at {out_path}")
+    if not _ngram_file_ok(out_path, discovered_prefix, expected_bits=nb):
+        raise RuntimeError(
+            f"n-gram quantization did not produce expected K={nb} table ({discovered_prefix}) at {out_path}"
+        )
     log(f"n-gram sidecar ready: {out_path.stat().st_size / 1e9:.2f} GB in {time.time() - t0:.0f}s")
     return str(out_path)
 
@@ -279,8 +318,10 @@ def capture_clean_hessians(
 
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(store_dir, exist_ok=True)
-    if int(cal_cols) != 2048:
-        raise ValueError(f"Qwen4 MoE calibration rows are locked to 2048 tokens, got {cal_cols}")
+    if int(cal_cols) <= 0 or int(cal_cols) % 256 != 0:
+        raise ValueError(
+            f"Qwen4 calibration cal_cols must be a positive multiple of 256 (e.g. 2048 or 4096), got {cal_cols}"
+        )
     lock = calibrate.set_deterministic(seed)
     ngram_path = prepare_ngram_file(hf_dir, out_dir, ngram_bits=ngram_bits, device=device)
     t0 = time.time()
@@ -304,10 +345,8 @@ def capture_clean_hessians(
             if tuple(r.shape) != (1, int(cal_cols)):
                 raise RuntimeError(f"bad calibration row shape {tuple(r.shape)}")
         cal_data_path = Path(store_dir) / "cal_data.safetensors"
-        from safetensors.torch import save_file
-
         cal_ids = torch.cat([r.long().cpu() for r in rows], dim=0).contiguous()
-        save_file({"input_ids": cal_ids}, str(cal_data_path))
+        atomic_save_file({"input_ids": cal_ids}, cal_data_path)
         cal_sha = hashlib.sha256(cal_ids.numpy().tobytes()).hexdigest()
         log(
             f"calibration rows={len(rows)} cols={cal_cols} tokens={cal_ids.numel()} sha256={cal_sha[:16]}"
@@ -514,16 +553,13 @@ class Qwen4CleanHessianLoader:
         # Free previous module Hessians promptly.
         gc.collect()
 
-    def _get_full_H(self, fname: str, qmap: str) -> torch.Tensor:
+    def _get_full_H(self, fname: str, qmap: str) -> tuple[torch.Tensor, bool]:
+        was_loaded = self._loaded_file == fname and qmap in self._loaded_qmaps
         self._ensure_file(fname)
         rec = self._loaded_qmaps[qmap]
         if rec.get("packed", True):
-            return self._unpack(rec["H_packed"], int(rec["n"]))
-        # Stock ExLlamaV3 shares one H_data dict per qmap across linears with identical
-        # input (q/k/v, gate/up, PLE key/value); finalize_capture_H mutates that dict's H
-        # in place once and memoizes the factorization. Each unique qmap load gets its own
-        # independent matrix here; linears sharing the qmap reuse the same finalized dict.
-        return rec["H"].float().clone()
+            return self._unpack(rec["H_packed"], int(rec["n"])), was_loaded
+        return rec["H"].float().clone(), was_loaded
 
     def get_H_data(self, args, linear, capture_H, state):
         self.stats["calls"] += 1
@@ -541,33 +577,32 @@ class Qwen4CleanHessianLoader:
             )
         fname = self.file_for_key[key]
         qmap = self.linear_map[key]
-        cache_key = f"{fname}::{qmap}"
-        hd = self._hd_cache.get(cache_key)
-        if hd is None:
-            H = self._get_full_H(fname, qmap)
-            if H.shape != (linear.in_features, linear.in_features):
-                raise ValueError(
-                    f"{key}: Hessian shape {tuple(H.shape)} != in_features={linear.in_features}"
-                )
-            rec = self._loaded_qmaps[qmap]
-            count = max(int(rec.get("count", 1)), 1)
-            hd = linear.init_H_data(False)
-            hd.update(
-                {
-                    "H": H,
-                    "H_swap_device": linear.device,
-                    "packed": False,
-                    "n": int(linear.in_features),
-                    "first_key": key,
-                    "count": count,
-                    "num_total": count,
-                    "device": linear.device,
-                    "finalized": False,
-                }
-            )
-            self._hd_cache[cache_key] = hd
-        else:
+        # Return an isolated hd dict with a cloned H tensor per linear (matching calibrate.py:273)
+        # while keeping raw CPU qmap data cached in _loaded_qmaps (zero extra disk loads). This
+        # prevents cross-contamination when ExLlamaV3 mutates H in place under --scaled_hessian.
+        H, cache_hit = self._get_full_H(fname, qmap)
+        if cache_hit:
             self.stats["cache_hits"] += 1
+        if H.shape != (linear.in_features, linear.in_features):
+            raise ValueError(
+                f"{key}: Hessian shape {tuple(H.shape)} != in_features={linear.in_features}"
+            )
+        rec = self._loaded_qmaps[qmap]
+        count = max(int(rec.get("count", 1)), 1)
+        hd = linear.init_H_data(False)
+        hd.update(
+            {
+                "H": H,
+                "H_swap_device": linear.device,
+                "packed": False,
+                "n": int(linear.in_features),
+                "first_key": key,
+                "count": count,
+                "num_total": count,
+                "device": linear.device,
+                "finalized": False,
+            }
+        )
         return hd, None
 
 
@@ -577,13 +612,11 @@ def loader_manifest(store_dir: str | Path) -> dict:
 
 def make_probe_dir(dir_: str) -> str:
     """Probe dir with one fake hin file so convert_model selects precomputed-Hessian mode."""
-    from safetensors.torch import save_file
-
     probe_dir = os.path.join(dir_, "hessian_probe")
     os.makedirs(probe_dir, exist_ok=True)
     probe = os.path.join(probe_dir, "model.language_model.layers.0.input.safetensors")
     if not os.path.exists(probe):
-        save_file({"hin": torch.zeros(1, dtype=torch.float32)}, probe)
+        atomic_save_file({"hin": torch.zeros(1, dtype=torch.float32)}, probe)
     return probe_dir
 
 
@@ -605,13 +638,22 @@ def convert_qwen4(
     shard_size_mb: int = 4096,
     out_json: str | None = None,
     max_module: int | None = None,
+    allow_below_floor: bool = False,
+    cs_search: int | None = None,
 ) -> dict:
     from exllamav3.conversion import convert_model as cm
 
     from . import calibrate
 
     validate_qwen4_convert_args(
-        bits, head_bits, mtp_bits, embed_bits, vision_bits, ngram_bits, codebook
+        bits,
+        head_bits,
+        mtp_bits,
+        embed_bits,
+        vision_bits,
+        ngram_bits,
+        codebook,
+        allow_below_floor=allow_below_floor,
     )
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(work_dir, exist_ok=True)
@@ -623,11 +665,15 @@ def convert_qwen4(
     ]
     if stale:
         raise FileExistsError(f"out_dir already contains model shards: {stale[:5]}")
-    ngram_path = prepare_ngram_file(hf_dir, out_dir, ngram_bits=ngram_bits, device=device)
+    ngram_path = prepare_ngram_file(
+        hf_dir, out_dir, ngram_bits=ngram_bits, device=device, cs_search=cs_search
+    )
     cal_data = Path(hessian_store) / "cal_data.safetensors"
     probe_root = tempfile.mkdtemp(prefix="hybrid_ptq_q4probe_", dir=work_dir)
     probe_dir = make_probe_dir(probe_root)
-    cal_rows = int(loader_manifest(hessian_store).get("cal_rows", 8))
+    manifest = loader_manifest(hessian_store)
+    cal_rows = int(manifest.get("cal_rows", 8))
+    cal_cols = int(manifest.get("cal_cols", 2048))
     argv = [
         "-i",
         str(hf_dir),
@@ -660,7 +706,7 @@ def convert_qwen4(
         "-cr",
         str(cal_rows),
         "-cc",
-        "2048",
+        str(cal_cols),
         "-ss",
         str(int(shard_size_mb)),
     ]
@@ -692,7 +738,7 @@ def convert_qwen4(
     finally:
         torch.set_grad_enabled(prev_grad)
         cm.get_H_data = orig_get_h
-        shutil.rmtree(probe_root, ignore_errors=True)
+        safe_rmtree(probe_root, ignore_errors=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -742,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
     p1.add_argument("--hf-dir", required=True)
     p1.add_argument("--out-dir", required=True)
     p1.add_argument("--ngram-bits", type=int, default=8)
+    p1.add_argument("--cs-search", type=int, default=None)
     p1.add_argument("--device", type=int, default=0)
     p1.add_argument("--force", action="store_true")
 
@@ -769,6 +816,8 @@ def main(argv: list[str] | None = None) -> int:
     p3.add_argument("--embed-bits", type=float, default=16.0)
     p3.add_argument("--vision-bits", type=float, default=6.0)
     p3.add_argument("--ngram-bits", type=int, default=8)
+    p3.add_argument("--cs-search", type=int, default=None)
+    p3.add_argument("--allow-below-floor", action="store_true", default=False)
     p3.add_argument("--codebook", default="mul1")
     p3.add_argument("--device", type=int, default=0)
     p3.add_argument("--resident-cap-gb", type=float, default=12.0)
@@ -779,7 +828,12 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "prepare-ngram":
         path = prepare_ngram_file(
-            args.hf_dir, args.out_dir, args.ngram_bits, args.device, force=args.force
+            args.hf_dir,
+            args.out_dir,
+            args.ngram_bits,
+            args.device,
+            force=args.force,
+            cs_search=args.cs_search,
         )
         print(json.dumps({"ngram_file": path}, indent=1))
         return 0
@@ -796,9 +850,9 @@ def main(argv: list[str] | None = None) -> int:
             ngram_bits=args.ngram_bits,
         )
         if args.out_json:
-            Path(args.out_json).write_text(
+            atomic_write_text(
+                args.out_json,
                 json.dumps({k: v for k, v in res.items() if k != "linear_map"}, indent=1),
-                encoding="utf-8",
             )
         print(
             json.dumps(
@@ -838,6 +892,8 @@ def main(argv: list[str] | None = None) -> int:
             args.shard_size_mb,
             args.out_json,
             args.max_module,
+            allow_below_floor=bool(args.allow_below_floor),
+            cs_search=args.cs_search,
         )
         print(
             json.dumps(

@@ -232,7 +232,9 @@ def _safe_ppl_exp(nll: float, count: int, label: str) -> float:
     return round(math.exp(avg), 4)
 
 
-def chunk_nll_from_logits(logits, target, slice_size: int = 128) -> tuple[float, int]:
+def chunk_nll_from_logits(
+    logits, target, slice_size: int = 128, valid_vocab: int | None = None
+) -> tuple[float, int]:
     import torch
     import torch.nn.functional as F
 
@@ -241,10 +243,17 @@ def chunk_nll_from_logits(logits, target, slice_size: int = 128) -> tuple[float,
     with torch.no_grad():
         for s in range(0, n, slice_size):
             e = min(s + slice_size, n)
-            lp = F.log_softmax(logits[s:e].float(), dim=-1)
+            sl = kld_utils.mask_padded_vocab(logits[s:e].float(), valid_vocab)
+            lp = F.log_softmax(sl, dim=-1)
             tgt = target[s:e]
             nll += float(-lp.gather(1, tgt.unsqueeze(1)).sum().item())
     return nll, n
+
+
+def _effective_ngram_mode(ngram_ram: bool | None = None) -> str:
+    if ngram_ram is not None:
+        return "ram" if bool(ngram_ram) else "disk"
+    return "disk" if os.environ.get("EXL3_NGRAM_STREAM") == "1" else "ram"
 
 
 def eval_ppl(
@@ -255,10 +264,14 @@ def eval_ppl(
     chunk_len: int = 1024,
     first: int = 512,
     device: str = "cuda:0",
+    valid_vocab: int | None = None,
+    ngram_ram: bool | None = None,
 ):
     import torch
 
-    out = {}
+    out: dict = {
+        "_meta": {"ngram_mode": _effective_ngram_mode(ngram_ram), "valid_vocab": valid_vocab}
+    }
     with torch.no_grad():
         for name, fname in (("wt2", "wt2_eval.txt"), ("code", "code_eval.txt")):
             text = (eval_dir / fname).read_text(encoding="utf-8")
@@ -275,10 +288,14 @@ def eval_ppl(
                 if logits.dim() == 3:
                     logits = logits[0]
                 v, c = chunk_nll_from_logits(
-                    logits[first - 1 : chunk_len - 1], chunk[0, first:chunk_len]
+                    logits[first - 1 : chunk_len - 1],
+                    chunk[0, first:chunk_len],
+                    valid_vocab=valid_vocab,
                 )
                 vo, co = chunk_nll_from_logits(
-                    logits[first : chunk_len - 1], chunk[0, first + 1 : chunk_len]
+                    logits[first : chunk_len - 1],
+                    chunk[0, first + 1 : chunk_len],
+                    valid_vocab=valid_vocab,
                 )
                 nll16 += v
                 c16 += c
@@ -315,17 +332,25 @@ def eval_ppl_hf(
     chunk_len: int = 1024,
     first: int = 512,
     trust_remote_code: bool = False,
+    device: str | None = None,
+    device_map: str = "auto",
+    valid_vocab: int | None = None,
 ):
     import torch
     from transformers import AutoModelForCausalLM
 
     tok = load_hf_tokenizer(hf_dir, trust_remote_code=trust_remote_code)
+    effective_map = device if (device and device_map == "device") else device_map
     model = AutoModelForCausalLM.from_pretrained(
         hf_dir,
         dtype=torch.bfloat16,
-        device_map="cuda:0",
+        device_map=effective_map,
         trust_remote_code=bool(trust_remote_code),
     ).eval()
+    try:
+        input_dev = next(model.parameters()).device
+    except (StopIteration, AttributeError):
+        input_dev = torch.device(device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     out = {}
     with torch.no_grad():
         for name, fname in (("wt2", "wt2_eval.txt"), ("code", "code_eval.txt")):
@@ -337,10 +362,12 @@ def eval_ppl_hf(
                 s = ci * chunk_len
                 if s + chunk_len > ids.numel():
                     break
-                chunk = ids[s : s + chunk_len].unsqueeze(0).cuda()
+                chunk = ids[s : s + chunk_len].unsqueeze(0).to(input_dev)
                 logits = model(input_ids=chunk, use_cache=False).logits[0]
                 v, c = chunk_nll_from_logits(
-                    logits[first - 1 : chunk_len - 1], chunk[0, first:chunk_len]
+                    logits[first - 1 : chunk_len - 1],
+                    chunk[0, first:chunk_len].to(logits.device),
+                    valid_vocab=valid_vocab,
                 )
                 nll += v
                 cnt += c
@@ -356,7 +383,8 @@ def eval_ppl_hf(
                 "tokens": cnt,
             }
     del model
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return out
 
 
@@ -428,11 +456,17 @@ def stop_token_ids(tokenizer) -> list[int]:
     return list(dict.fromkeys(ids))
 
 
-def generate_one(gen, tokenizer, prompt: str, max_new_tokens: int) -> tuple[str, float, int]:
+def generate_one(
+    gen, tokenizer, prompt: str, max_new_tokens: int, trust_remote_code: bool = False
+) -> tuple[str, float, int]:
     from exllamav3.generator.sampler import ArgmaxSampler
 
     t0 = time.time()
-    rendered = render_chat(tokenizer, prompt)
+    rendered = (
+        render_chat(tokenizer, prompt, trust_remote_code=True)
+        if trust_remote_code
+        else render_chat(tokenizer, prompt)
+    )
     text, res = gen.generate(
         prompt=rendered,
         max_new_tokens=max_new_tokens,
@@ -453,12 +487,12 @@ def generate_one(gen, tokenizer, prompt: str, max_new_tokens: int) -> tuple[str,
     return ans, time.time() - t0, int(out_tokens or 0)
 
 
-def eval_micro(gen, tokenizer):
+def eval_micro(gen, tokenizer, trust_remote_code: bool = False):
     passed = strict = orig10 = 0
     details = []
     t0 = time.time()
     for idx, (prompt, expected) in enumerate(MICRO_PROMPTS):
-        ans, _, _ = generate_one(gen, tokenizer, prompt, 24)
+        ans, _, _ = generate_one(gen, tokenizer, prompt, 24, trust_remote_code=trust_remote_code)
         ok, sok = score_micro(expected, ans)
         passed += int(ok)
         strict += int(sok)
@@ -477,14 +511,16 @@ def eval_micro(gen, tokenizer):
     }
 
 
-def eval_cap50(gen, tokenizer, cap_json: Path):
+def eval_cap50(gen, tokenizer, cap_json: Path, trust_remote_code: bool = False):
     data = json.loads(Path(cap_json).read_text(encoding="utf-8"))
     items = data["items"]
     details = []
     t0 = time.time()
     for item in items:
         max_tok = int(item.get("max_new_tokens", 512 if item["kind"] == "gsm8k" else 128))
-        ans, sec, out_tokens = generate_one(gen, tokenizer, item["prompt"], max_tok)
+        ans, sec, out_tokens = generate_one(
+            gen, tokenizer, item["prompt"], max_tok, trust_remote_code=trust_remote_code
+        )
         ok, extra = score_cap_item(item, ans)
         # `got` is a bounded log preview only; out_chars/out_tokens record the full output.
         details.append(
@@ -516,7 +552,12 @@ def eval_cap50(gen, tokenizer, cap_json: Path):
 
 
 def eval_speed(
-    gen, tokenizer, prompt_tokens: int = 4000, gen_tokens: int = 512, kv_bits: int | None = None
+    gen,
+    tokenizer,
+    prompt_tokens: int = 4000,
+    gen_tokens: int = 512,
+    kv_bits: int | None = None,
+    trust_remote_code: bool = False,
 ):
     """Measure L4 prefill and decode throughput with FP32 GDN state.
 
@@ -528,10 +569,18 @@ def eval_speed(
     from exllamav3.generator.sampler import ArgmaxSampler
 
     filler = "The quick brown fox jumps over the lazy dog. " * ((prompt_tokens // 10) + 1)
+
     # Distinct prompts prevent prefix-cache hits between warmup, prefill timing and decode timing.
-    warmup_prompt = render_chat(tokenizer, "Warmup. " * 16)
-    prefill_prompt = render_chat(tokenizer, "A: " + filler[: prompt_tokens * 4])
-    full_prompt = render_chat(tokenizer, "B: " + filler[: prompt_tokens * 4])
+    def _rc(p: str) -> str:
+        return (
+            render_chat(tokenizer, p, trust_remote_code=True)
+            if trust_remote_code
+            else render_chat(tokenizer, p)
+        )
+
+    warmup_prompt = _rc("Warmup. " * 16)
+    prefill_prompt = _rc("A: " + filler[: prompt_tokens * 4])
+    full_prompt = _rc("B: " + filler[: prompt_tokens * 4])
     ids = tokenizer.encode(full_prompt, encode_special_tokens=True)
     sampler = ArgmaxSampler()
 
@@ -635,7 +684,12 @@ def run_speed_kv(
             )
             gen = make_generator(model, tokenizer, cache)
             res = eval_speed(
-                gen, tokenizer, prompt_tokens=prompt_tokens, gen_tokens=gen_tokens, kv_bits=int(kv)
+                gen,
+                tokenizer,
+                prompt_tokens=prompt_tokens,
+                gen_tokens=gen_tokens,
+                kv_bits=int(kv),
+                trust_remote_code=trust_remote_code,
             )
             res["ngram_mode"] = mode or "default"
             out[f"speed_kv{kv}{suffix}"] = res
@@ -659,7 +713,12 @@ def run_speed_kv(
         tokenizer.hf_tokenizer = load_hf_tokenizer(model_dir, trust_remote_code=trust_remote_code)
         gen = make_generator(model, tokenizer, cache)
         res = eval_speed(
-            gen, tokenizer, prompt_tokens=prompt_tokens, gen_tokens=gen_tokens, kv_bits=None
+            gen,
+            tokenizer,
+            prompt_tokens=prompt_tokens,
+            gen_tokens=gen_tokens,
+            kv_bits=None,
+            trust_remote_code=trust_remote_code,
         )
         res["ngram_mode"] = mode or "default"
         out[f"speed_kvfp16{suffix}"] = res
@@ -675,6 +734,25 @@ def run_speed_kv(
 # ---------------------------------------------------------------------------------------------
 
 
+def _golden_valid_vocab(
+    golden_dir: str | Path, explicit_valid_vocab: int | None, raw_padded: bool
+) -> int | None:
+    """Align student KLD masking with a golden directory's own valid_vocab unless overridden."""
+    if raw_padded:
+        return None
+    if explicit_valid_vocab is not None:
+        return int(explicit_valid_vocab)
+    meta_path = Path(golden_dir) / "kld.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            vv = meta.get("valid_vocab")
+            return int(vv) if vv is not None else None
+        except Exception:
+            return None
+    return None
+
+
 def eval_public_kld(
     model_dir: str,
     golden_dir: str,
@@ -687,6 +765,8 @@ def eval_public_kld(
     device: str = "cuda:0",
     chunk_rows: int = 128,
     prefill_chunk: int = 4096,
+    valid_vocab: int | None = None,
+    ngram_ram: bool | None = None,
 ) -> dict:
     """Score golden docs (filtered by doc tokens <= max_tokens) with 513-cell KLD."""
     import torch
@@ -701,6 +781,11 @@ def eval_public_kld(
         all_ids = kept
     if max_docs > 0:
         all_ids = all_ids[:max_docs]
+    if not all_ids:
+        raise ValueError(
+            f"eval_public_kld: 0 docs remain after filtering "
+            f"(ref.n_docs={ref.n_docs}, max_tokens={max_tokens}, max_docs={max_docs})"
+        )
     max_tok = max(int(ref.docs[d]["tokens"]) for d in all_ids)
     cache_max = kld_utils.round_up_page(max_tok, 256)
     t0 = time.time()
@@ -709,12 +794,14 @@ def eval_public_kld(
         cache_max,
         kv_bits=kv_bits,
         device=device,
+        ngram_ram=ngram_ram,
     )
     lm_head = kld_utils.find_lm_head(model)
+    ngram_mode = _effective_ngram_mode(ngram_ram)
     log(
         f"public kld: golden={golden_dir} docs={len(all_ids)}/{ref.n_docs} "
         f"max_doc_tokens={max_tok} excluded={excluded} kv={'q' + str(kv_bits) if kv_bits else 'fp16'} "
-        f"recurrent=fp32",
+        f"recurrent=fp32 ngram_mode={ngram_mode}",
         "public-kld",
     )
     try:
@@ -727,10 +814,12 @@ def eval_public_kld(
             device=device,
             chunk_rows=chunk_rows,
             prefill_chunk=prefill_chunk,
+            valid_vocab=valid_vocab,
         )
     finally:
         del lm_head, model, cache, config
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     kl = summary.pop("kld", None)
     if kl is None:
         kl = {k: summary.pop(k) for k in ("mean", "median", "p99", "p99_9", "max") if k in summary}
@@ -755,12 +844,13 @@ def eval_public_kld(
             "max_tokens_filter": int(max_tokens),
             "kv_protocol": f"quant q{kv_bits} KV" if kv_bits else "fp16 KV",
             "recurrent_dtype": "fp32",
+            "ngram_mode": ngram_mode,
+            "valid_vocab": valid_vocab,
             "sec": round(time.time() - t0, 1),
         },
     }
     if out_path:
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(out_path).write_text(json.dumps(report, indent=1), encoding="utf-8")
+        atomic_write_text(out_path, json.dumps(report, indent=1))
     log(
         f"public kld done: positions={report['positions']} mean={report['kld']['mean']} "
         f"p99.9={report['kld']['p99_9']} top1={report['top1_agreement']} "
@@ -777,8 +867,7 @@ def eval_public_kld(
 
 def write_model_card(out_path: str | Path, title: str, payload: dict) -> None:
     out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.with_suffix(".json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    atomic_write_text(out_path.with_suffix(".json"), json.dumps(payload, indent=1))
     md = [f"# {title}", ""]
     for section, content in payload.items():
         if section.startswith("_"):
@@ -795,7 +884,7 @@ def write_model_card(out_path: str | Path, title: str, payload: dict) -> None:
         else:
             md.append(str(content))
         md.append("")
-    out_path.with_suffix(".md").write_text("\n".join(md), encoding="utf-8")
+    atomic_write_text(out_path.with_suffix(".md"), "\n".join(md))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -815,6 +904,7 @@ def run_tasks(args) -> dict:
     if "parity" in tasks and not args.parity_hf:
         raise ValueError("--parity-hf is required when 'parity' task is requested")
     trust_remote_code = bool(getattr(args, "trust_remote_code", False))
+    raw_padded = bool(getattr(args, "raw_padded_vocab", False))
     eval_dir = Path(args.eval_dir)
     result = {
         "label": args.label or Path(args.model_dir).resolve().name,
@@ -824,6 +914,11 @@ def run_tasks(args) -> dict:
     }
     t0 = time.time()
     tok_hf = load_hf_tokenizer(args.model_dir, trust_remote_code=trust_remote_code)
+    valid_vocab = (
+        None
+        if raw_padded
+        else (getattr(args, "valid_vocab", None) or kld_utils.resolve_valid_vocab(tokenizer=tok_hf))
+    )
     need_gen = bool(set(tasks) & {"micro", "cap50"})
     need_speed = "speed" in tasks
     need_metrics = bool(set(tasks) & {"ppl", "parity"})
@@ -838,7 +933,14 @@ def run_tasks(args) -> dict:
         )
         result["gdn_recurrent_dtype"] = "fp32_requested"
     if "ppl" in tasks:
-        result["ppl"] = eval_ppl(model, tok_hf, eval_dir, n_chunks=args.chunks, device=args.device)
+        result["ppl"] = eval_ppl(
+            model,
+            tok_hf,
+            eval_dir,
+            n_chunks=args.chunks,
+            device=args.device,
+            valid_vocab=valid_vocab,
+        )
         result["matched16_wt2_ppl"] = result["ppl"]["wt2"]["ppl16"]
         result["matched16_code_ppl"] = result["ppl"]["code"]["ppl16"]
     if "parity" in tasks:
@@ -847,8 +949,17 @@ def run_tasks(args) -> dict:
             eval_dir,
             n_chunks=args.parity_chunks,
             trust_remote_code=trust_remote_code,
+            device=args.device,
+            valid_vocab=valid_vocab,
         )
-        exl_res = eval_ppl(model, tok_hf, eval_dir, n_chunks=args.parity_chunks, device=args.device)
+        exl_res = eval_ppl(
+            model,
+            tok_hf,
+            eval_dir,
+            n_chunks=args.parity_chunks,
+            device=args.device,
+            valid_vocab=valid_vocab,
+        )
         deltas = {}
         for k in ("wt2", "code"):
             d = (exl_res[k]["ppl16"] - hf_res[k]["ppl"]) / hf_res[k]["ppl"]
@@ -880,12 +991,15 @@ def run_tasks(args) -> dict:
         result["gdn_recurrent_dtype"] = "fp32_requested"
         gen = make_generator(model, tokenizer, cache)
         if "micro" in tasks:
-            result.update(eval_micro(gen, tokenizer))
+            result.update(eval_micro(gen, tokenizer, trust_remote_code=trust_remote_code))
         if "cap50" in tasks:
-            result.update(eval_cap50(gen, tokenizer, Path(args.cap_json)))
+            result.update(
+                eval_cap50(gen, tokenizer, Path(args.cap_json), trust_remote_code=trust_remote_code)
+            )
         del gen, cache, model, config, tokenizer
         torch.cuda.empty_cache()
 
+    explicit_vv = getattr(args, "valid_vocab", None)
     if "kld256" in tasks:
         r = eval_public_kld(
             args.model_dir,
@@ -897,6 +1011,7 @@ def run_tasks(args) -> dict:
             max_docs=args.max_docs,
             kv_bits=args.kld_kv_bits,
             device=args.device,
+            valid_vocab=_golden_valid_vocab(args.golden_256, explicit_vv, raw_padded),
         )
         result["kld_256"] = r
     if "kld574" in tasks:
@@ -910,6 +1025,7 @@ def run_tasks(args) -> dict:
             max_docs=args.max_docs,
             kv_bits=args.kld_kv_bits,
             device=args.device,
+            valid_vocab=_golden_valid_vocab(args.golden_574, explicit_vv, raw_padded),
         )
         result["kld_574"] = r
     if "kldheld" in tasks:
@@ -925,6 +1041,7 @@ def run_tasks(args) -> dict:
             max_docs=0,
             kv_bits=args.kld_kv_bits,
             device=args.device,
+            valid_vocab=_golden_valid_vocab(args.golden_heldout, explicit_vv, raw_padded),
         )
         result["kld_heldout"] = r
     if need_speed:
@@ -990,6 +1107,18 @@ def main(argv: list[str] | None = None) -> int:
         help="optional comma list ram,disk for PLE n-gram placement speed comparison",
     )
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument(
+        "--valid-vocab",
+        type=int,
+        default=None,
+        help="explicit non-padded vocab size for masking trailing padded logit columns",
+    )
+    ap.add_argument(
+        "--raw-padded-vocab",
+        action="store_true",
+        default=False,
+        help="score over all raw padded vocab columns (e.g. 248320) to match external challenge score.py",
+    )
     ap.add_argument(
         "--trust-remote-code",
         action="store_true",

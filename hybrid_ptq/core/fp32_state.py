@@ -126,12 +126,26 @@ def assert_recurrent_fp32(
 
 
 def patch_hf_gdn_fp32(model: Any) -> dict:
-    """Enforce FP32 recurrent state on a HF model/cache."""
-    info = {"config_patched": False, "tensors_cast": 0, "hooked": 0}
+    """Enforce FP32 recurrent state on a HF model/cache (incl. nested text_config/llm_config)."""
+    info: dict[str, Any] = {
+        "config_patched": False,
+        "patched_configs": [],
+        "tensors_cast": 0,
+        "hooked": 0,
+    }
     cfg = getattr(model, "config", None)
-    if cfg is not None and hasattr(cfg, "mamba_ssm_dtype"):
-        cfg.mamba_ssm_dtype = "float32"
-        info["config_patched"] = True
+    if cfg is not None:
+        targets = [("config", cfg)]
+        for sub_name in ("text_config", "llm_config"):
+            sub_cfg = getattr(cfg, sub_name, None)
+            if sub_cfg is not None:
+                targets.append((f"config.{sub_name}", sub_cfg))
+        for path_name, obj in targets:
+            for attr in ("mamba_ssm_dtype", "mamba_ssm_cache_dtype"):
+                if hasattr(obj, attr):
+                    setattr(obj, attr, "float32")
+                    info["config_patched"] = True
+                    info["patched_configs"].append(f"{path_name}.{attr}")
     info["tensors_cast"] += cast_recurrent_to_fp32(model)
 
     def hook(mod, _inp, out):
@@ -167,20 +181,34 @@ def exllamav3_cache_kwargs(kv_bits: int | None = None) -> dict:
     return kwargs
 
 
-def inspect_exllamav3_cache(cache: Any) -> dict[str, str]:
-    """Collect stored GDN/Mamba recurrent/conv/ssm state dtypes from an ExLlamaV3 Cache."""
+def inspect_exllamav3_cache(cache: Any, include_conv: bool = False) -> dict[str, str]:
+    """Collect stored GDN/Mamba recurrent/ssm state dtypes from an ExLlamaV3 Cache.
+
+    Stock ExLlamaV3 stores GDN/ShortConv ``conv_state`` ring buffers in activation dtype
+    (BF16/FP16) regardless of ``Cache(recurrent_dtype=torch.float)``, while ``recurrent_state``
+    and ``ssm_state`` hold the recurrent matrix governed by ``recurrent_dtype``. Set
+    ``include_conv=True`` for diagnostic reporting of ``conv_state`` alongside recurrent states.
+    """
     import torch
 
     out: dict[str, str] = {}
     layers = getattr(cache, "recurrent_layers", None)
     if not isinstance(layers, dict):
         return out
+    attrs = (
+        ("recurrent_state", "ssm_state", "conv_state")
+        if include_conv
+        else (
+            "recurrent_state",
+            "ssm_state",
+        )
+    )
     for n, (inst, ls) in enumerate(layers.items()):
         mod = getattr(inst, "module", inst)
         name = type(inst).__name__
         idx = getattr(inst, "layer_idx", getattr(mod, "layer_idx", None))
         base_key = f"{name}[{idx}]" if idx is not None else f"{name}#{n}"
-        for attr in ("recurrent_state", "conv_state", "ssm_state"):
+        for attr in attrs:
             st = getattr(ls, attr, None)
             if isinstance(st, torch.Tensor):
                 key = base_key if attr == "recurrent_state" else f"{base_key}.{attr}"
@@ -189,7 +217,7 @@ def inspect_exllamav3_cache(cache: Any) -> dict[str, str]:
 
 
 def assert_exllamav3_cache_fp32(cache: Any, context: str = "") -> dict[str, str]:
-    dtypes = inspect_exllamav3_cache(cache)
+    dtypes = inspect_exllamav3_cache(cache, include_conv=False)
     if not dtypes:
         raise AssertionError(
             f"no ExLlamaV3 recurrent_state tensors found in cache {context}; "

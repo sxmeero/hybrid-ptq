@@ -37,6 +37,8 @@ class TestQwen4Pipeline(unittest.TestCase):
     def test_convert_arg_invariants(self):
         qp.validate_qwen4_convert_args(2.5, 6.0, 5.0, 16.0, 6.0, 8, "mul1")
         qp.validate_qwen4_convert_args(3.0, 8.0, 5.0, 16.0, 6.0, 8, "mul1")
+        qp.validate_qwen4_convert_args(2.5, 6.0, 5.0, 16.0, 6.0, 6, "mul1")
+        qp.validate_qwen4_convert_args(2.5, 6.0, 5.0, 16.0, 6.0, 4, "mul1")
         with self.assertRaises(ValueError):
             qp.validate_qwen4_convert_args(2.5, 5.0, 5.0, 16.0, 6.0, 8, "mul1")
         with self.assertRaises(ValueError):
@@ -45,8 +47,9 @@ class TestQwen4Pipeline(unittest.TestCase):
             qp.validate_qwen4_convert_args(2.5, 6.0, 5.0, 8.0, 6.0, 8, "mul1")
         with self.assertRaises(ValueError):
             qp.validate_qwen4_convert_args(2.5, 6.0, 5.0, 16.0, 4.0, 8, "mul1")
-        with self.assertRaises(ValueError):
-            qp.validate_qwen4_convert_args(2.5, 6.0, 5.0, 16.0, 6.0, 4, "mul1")
+        for bad_ngb in (0, 9, 4.5, float("nan"), True):
+            with self.assertRaises(ValueError):
+                qp.validate_qwen4_convert_args(2.5, 6.0, 5.0, 16.0, 6.0, bad_ngb, "mul1")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             qp.validate_qwen4_convert_args(2.5, 6.0, 5.0, 16.0, 6.0, 8, "mcg")
 
@@ -119,9 +122,12 @@ class TestQwen4Pipeline(unittest.TestCase):
             self.assertFalse(hd_k["packed"])
             self.assertEqual(hd_k["count"], 2048)
             self.assertEqual(hd_k["num_total"], 2048)
-            # second linear sharing the same qmap reuses the same finalized-able H_data
+            # second linear sharing the same qmap gets an isolated cloned H dict (B10)
+            # while hitting the in-RAM CPU qmap cache with zero extra disk loads
             hd_v, _ = loader.get_H_data({}, _FakeLinear(key_v, n), None, None)
-            self.assertIs(hd_v, hd_k)
+            self.assertIsNot(hd_v, hd_k)
+            self.assertNotEqual(hd_v["H"].data_ptr(), hd_k["H"].data_ptr())
+            self.assertTrue(torch.allclose(hd_v["H"], H, atol=1e-6))
             self.assertEqual(loader.stats["file_loads"], 1)
             self.assertEqual(loader.stats["cache_hits"], 1)
             # side models delegate to the stock uncalibrated path

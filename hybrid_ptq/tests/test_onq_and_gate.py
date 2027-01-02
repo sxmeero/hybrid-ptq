@@ -1050,7 +1050,7 @@ class TestEvalSpeed(unittest.TestCase):
         sys.modules["exllamav3.generator.sampler"] = fake_sampler
         try:
             with (
-                mock.patch.object(eval_suite, "render_chat", lambda tok, p: p),
+                mock.patch.object(eval_suite, "render_chat", lambda tok, p, **_kw: p),
                 mock.patch.object(eval_suite.time, "time", side_effect=[0.0, 1.0, 2.0, 7.0]),
             ):
                 res = eval_suite.eval_speed(
@@ -1125,7 +1125,7 @@ class TestEvalCap50(unittest.TestCase):
                         }
                     )
                 )
-                with mock.patch.object(eval_suite, "render_chat", lambda tok, p: p):
+                with mock.patch.object(eval_suite, "render_chat", lambda tok, p, **_kw: p):
                     res = eval_suite.eval_cap50(FakeGen(), FakeTok(), cap)
         finally:
             for k, v in old.items():

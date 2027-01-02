@@ -13,7 +13,8 @@ import os
 import shutil
 from pathlib import Path
 
-from .atomic_io import atomic_write_text
+from .atomic_io import atomic_copy_file, atomic_save_file, atomic_write_text, safe_rmtree
+from .kld_utils import mask_padded_vocab
 
 DTYPE_BYTES = {
     "BOOL": 1,
@@ -32,7 +33,7 @@ DTYPE_BYTES = {
     "I64": 8,
 }
 EXL3_SUFFIXES = (".trellis", ".suh", ".svh", ".mcg", ".mul1")
-# Stock ExLlamaV3 v1.7.6 n-gram/PLE metadata suffixes (conversion/ngram.py).
+# Stock ExLlamaV3 >= v1.7.6 n-gram/PLE metadata suffixes (conversion/ngram.py).
 STOCK_PLE_SUFFIXES = (
     ".signs",
     ".head_bias",
@@ -41,6 +42,12 @@ STOCK_PLE_SUFFIXES = (
     ".ngram_heads_offsets",
     ".ngram_heads_vocab_sizes",
     ".layer_multipliers",
+)
+# Stock ExLlamaV3 Nemotron/Mamba-2 non-quantized parameter suffixes.
+STOCK_NEMOTRON_SUFFIXES = (
+    ".D",
+    ".e_score_correction_bias",
+    ".summary_idxs",
 )
 STOCK_TENSOR_SUFFIXES = (
     set(EXL3_SUFFIXES)
@@ -53,7 +60,42 @@ STOCK_TENSOR_SUFFIXES = (
         ".dt_bias",
     }
     | set(STOCK_PLE_SUFFIXES)
+    | set(STOCK_NEMOTRON_SUFFIXES)
 )
+
+
+def is_ple_sidecar_key(key: str) -> bool:
+    """Unified PLE n-gram sidecar key predicate shared by export_stock and adapters."""
+    if ".ngram_embedding" in key:
+        return True
+    if any(
+        key.endswith(s)
+        for s in (
+            ".ngram_heads_offsets",
+            ".ngram_heads_vocab_sizes",
+            ".head_offsets",
+            ".head_vocab_sizes",
+            ".head_bias",
+            ".layer_multipliers",
+            ".signs",
+        )
+    ):
+        return (
+            ".ple_embedding." in key
+            or ".ngram_embedding" in key
+            or key.endswith(
+                (
+                    ".ngram_heads_offsets",
+                    ".ngram_heads_vocab_sizes",
+                    ".head_offsets",
+                    ".head_vocab_sizes",
+                    ".head_bias",
+                    ".layer_multipliers",
+                    ".signs",
+                )
+            )
+        )
+    return False
 
 
 def is_stock_tensor_key(key: str) -> bool:
@@ -63,22 +105,32 @@ def is_stock_tensor_key(key: str) -> bool:
 
 
 def group_of(key: str) -> str:
-    if key.startswith("model.visual.") or key.startswith("visual."):
-        return "vision"
-    if key.startswith("mtp.") or key.startswith("model.mtp."):
-        return "mtp"
-    if key.startswith("lm_head"):
-        return "lm_head"
-    if "embed_tokens" in key:
-        return "embed"
-    if ".ple_embedding." in key and (
-        ".ngram_embedding" in key
-        or ".ngram_heads_" in key
-        or ".head_offsets" in key
-        or ".head_vocab_sizes" in key
-        or ".head_bias" in key
-        or key.endswith("layer_multipliers")
+    if key.startswith(
+        (
+            "model.visual.",
+            "visual.",
+            "vision_model.",
+            "model.vision_model.",
+            "mlp1.",
+            "model.mlp1.",
+            "vision_projector.",
+            "model.vision_projector.",
+        )
     ):
+        return "vision"
+    if key.startswith(("mtp.", "model.mtp.", "language_model.mtp.", "model.language_model.mtp.")):
+        return "mtp"
+    if key.startswith(
+        (
+            "lm_head",
+            "language_model.lm_head",
+            "model.language_model.lm_head",
+        )
+    ):
+        return "lm_head"
+    if "embed_tokens" in key or "backbone.embeddings" in key:
+        return "embed"
+    if is_ple_sidecar_key(key):
         return "ngram_sidecar"
     return "text_trunk"
 
@@ -102,7 +154,7 @@ def analyze_exl3(model_dir: str | Path) -> dict:
         for k in ("text_trunk", "embed", "lm_head", "mtp", "vision", "ngram_sidecar")
     }
     file_meta = []
-    exl3_bases: dict[str, dict[str, tuple[str, int]]] = {}
+    exl3_bases: dict[str, dict[str, tuple[str, int, tuple[int, ...]]]] = {}
     base_file_md: dict[str, dict] = {}
     n_tensors = 0
     for f in files:
@@ -112,13 +164,14 @@ def analyze_exl3(model_dir: str | Path) -> dict:
             for k in sf.keys():
                 sl = sf.get_slice(k)
                 dt = sl.get_dtype()
+                shp = tuple(int(x) for x in sl.get_shape())
                 n = 1
-                for x in sl.get_shape():
-                    n *= int(x)
+                for x in shp:
+                    n *= x
                 metas.append((k, dt, n))
                 if k.endswith(EXL3_SUFFIXES):
                     base, part = k.rsplit(".", 1)
-                    exl3_bases.setdefault(base, {})[part] = (dt, n)
+                    exl3_bases.setdefault(base, {})[part] = (dt, n, shp)
                     if base not in base_file_md:
                         base_file_md[base] = fmd
         n_tensors += len(metas)
@@ -135,12 +188,20 @@ def analyze_exl3(model_dir: str | Path) -> dict:
                 g = group_of(base)
                 if g == "ngram_sidecar":
                     fmd = base_file_md.get(base, {})
-                    if "rows" in fmd and "row_dim" in fmd:
+                    trellis_info = parts.get("trellis")
+                    if ".shard_" in base and "row_dim" in fmd:
+                        if trellis_info is not None and len(trellis_info[2]) >= 1:
+                            params = int(trellis_info[2][0]) * int(fmd["row_dim"])
+                        elif "shard_rows" in fmd:
+                            params = int(fmd["shard_rows"]) * int(fmd["row_dim"])
+                        else:
+                            params = trellis_info[1] if trellis_info is not None else 0
+                    elif "rows" in fmd and "row_dim" in fmd:
                         params = int(fmd["rows"]) * int(fmd["row_dim"])
                     elif "suh" in parts and "svh" in parts:
                         params = parts["suh"][1] * parts["svh"][1]
                     else:
-                        params = parts.get("trellis", (None, 0))[1]
+                        params = trellis_info[1] if trellis_info is not None else 0
                 else:
                     if "suh" not in parts or "svh" not in parts:
                         raise ValueError(
@@ -149,7 +210,7 @@ def analyze_exl3(model_dir: str | Path) -> dict:
                         )
                     params = parts["suh"][1] * parts["svh"][1]
                 total_b = sum(
-                    _dtype_size(dt2, f"{base}.{p2}") * n2 for p2, (dt2, n2) in parts.items()
+                    _dtype_size(dt2, f"{base}.{p2}") * n2 for p2, (dt2, n2, _shp2) in parts.items()
                 )
                 by_group[g]["bytes"] += total_b
                 by_group[g]["params"] += params
@@ -216,16 +277,23 @@ def fold_suh(suh, suh_mult):
 
 
 def export_patched_model(
-    src_dir: str | Path, out_dir: str | Path, exl3_modules: dict, norm_modules: dict
+    src_dir: str | Path,
+    out_dir: str | Path,
+    exl3_modules: dict,
+    norm_modules: dict,
+    hardlink_unpatched: bool = False,
 ) -> int:
-    """Copy EXL3 model and patch svh, fold suh_mult into suh, patch norms (in place on copy).
+    """Copy EXL3 model and patch svh, fold suh_mult into suh, patch norms atomically.
 
-    Files that contain no trainable/patched tensors (notably the 20.8 GB Qwen4 PLE
-    n-gram sidecar) are hardlinked/copied without being read into host RAM.
+    Patched shards are read directly from ``src_dir`` and written via ``atomic_save_file``
+    (avoiding redundant 4 GB pre-copies). Unpatched shards (such as the 20.8 GB Qwen4 PLE
+    sidecar) default to safe atomic copy so ``src_dir`` can never be mutated via a shared
+    inode; opt into ``hardlink_unpatched=True`` on POSIX to save disk space safely (marked
+    read-only on POSIX only — never on Windows NTFS where read-only breaks ``rmtree``).
     """
     import torch
     from safetensors import safe_open
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import load_file
 
     if not exl3_modules and not norm_modules:
         raise ValueError("export_patched_model requires at least one exl3 or norm module to patch")
@@ -259,19 +327,23 @@ def export_patched_model(
                 shutil.copytree(s, dpath)
                 continue
             if not name.endswith(".safetensors"):
-                shutil.copy2(s, dpath)
+                atomic_copy_file(s, dpath)
                 continue
             with safe_open(s, framework="pt", device="cpu") as sf:
                 keys = set(sf.keys())
                 meta = sf.metadata()
             if not (keys & target_keys):
-                try:
-                    os.link(s, dpath)
-                except OSError:
-                    shutil.copy2(s, dpath)
+                if hardlink_unpatched and os.name != "nt":
+                    try:
+                        os.link(s, dpath)
+                        os.chmod(dpath, 0o444)
+                        continue
+                    except OSError:
+                        pass
+                atomic_copy_file(s, dpath)
                 continue
-            shutil.copy2(s, dpath)
-            d = load_file(dpath)
+            # Read directly from source shard `s` and write patched shard atomically to `dpath`.
+            d = load_file(s)
             changed = False
             for key, mod in exl3_modules.items():
                 sk = key + ".svh"
@@ -316,7 +388,9 @@ def export_patched_model(
                     patched += 1
                     matched_keys.add(key)
             if changed:
-                save_file(d, dpath, metadata=meta)
+                atomic_save_file(d, dpath, metadata=meta)
+            else:
+                atomic_copy_file(s, dpath)
             del d
         missing = sorted(expected_keys - matched_keys)
         if patched == 0 or missing:
@@ -325,7 +399,7 @@ def export_patched_model(
                 f"{len(missing)} expected key(s) missing from {src_dir}: {missing[:5]}"
             )
     except Exception:
-        shutil.rmtree(out_dir, ignore_errors=True)
+        safe_rmtree(out_dir, ignore_errors=True)
         raise
     return patched
 
@@ -336,6 +410,7 @@ def verify_stock_load(
     test_forward: bool = True,
     expected_recurrent_layers: int | None = None,
     trust_remote_code: bool = False,
+    valid_vocab: int | None = None,
 ) -> dict:
     """Load exported model with stock ExLlamaV3; verify stock keys and FP32 GDN state."""
     import torch
@@ -420,7 +495,8 @@ def verify_stock_load(
                 )
             info["recurrent_state_layers_expected"] = int(expected_recurrent_layers)
         if out.dim() == 3:
-            info["forward_smoke_top1"] = int(out[0, -1].argmax().item())
+            smoke_logits = mask_padded_vocab(out[0, -1].float(), valid_vocab)
+            info["forward_smoke_top1"] = int(smoke_logits.argmax().item())
             info["forward_ok"] = True
     del model
     return info
@@ -485,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         atomic_write_text(args.out, json.dumps(res, indent=1))
     if args.resident_cap_gb is not None and not res["resident_cap_ok"]:
-        raise SystemExit(
+        raise ValueError(
             f"resident {res['resident_gb_excl_mtp_host_embed']} GB > cap {args.resident_cap_gb}"
         )
     return 0

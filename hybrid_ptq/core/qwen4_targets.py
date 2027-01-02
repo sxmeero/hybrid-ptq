@@ -20,13 +20,19 @@ import torch
 import torch.nn.functional as F
 
 from .atomic_io import atomic_torch_save
+from .kld_utils import mask_padded_vocab
 from .qwen4_reference import build_lm_head, log, score_hidden_to_logits, stream_final_hidden
 
 
 def select_segments(
     payload: dict, max_tokens: int | None = None, max_segments: int | None = None, seed: int = 1234
 ) -> list[int]:
-    """Deterministic balanced subset across domains, preserving original segment order."""
+    """Deterministic round-robin balanced subset across sorted domains (order-preserving).
+
+    Note: ``seed`` is retained for API compatibility; selection is strictly deterministic
+    round-robin by sorted domain name and original segment order without random shuffling.
+    """
+    _ = seed
     if max_tokens is not None and int(max_tokens) <= 0:
         raise ValueError(f"max_tokens must be > 0, got {max_tokens}")
     if max_segments is not None and int(max_segments) <= 0:
@@ -72,6 +78,7 @@ def build_targets(
     max_tokens: int | None = None,
     max_segments: int | None = None,
     device: int = 0,
+    valid_vocab: int | None = None,
 ) -> dict:
     t0 = time.time()
     payload = torch.load(in_pt, map_location="cpu", weights_only=True)
@@ -116,13 +123,14 @@ def build_targets(
             row_tail = torch.empty((T,), dtype=torch.float32)
             for a, logits in score_hidden_to_logits(lm_head, hidden, device=device, chunk_rows=64):
                 n = logits.shape[0]
-                lp = F.log_softmax(logits.float(), dim=-1)
+                logits_m = mask_padded_vocab(logits.float(), valid_vocab)
+                lp = F.log_softmax(logits_m, dim=-1)
                 tl, ti = torch.topk(lp, k=int(topk), dim=-1)
                 tail = torch.clamp(1.0 - tl.exp().sum(dim=-1), min=1e-9)
                 row_idx[a : a + n] = ti.to(torch.int32).cpu()
                 row_lp[a : a + n] = tl.to(torch.float16).cpu()
                 row_tail[a : a + n] = tail.to(torch.float32).cpu()
-                del logits, lp, tl, ti, tail
+                del logits, logits_m, lp, tl, ti, tail
             idxs.append(row_idx)
             logps.append(row_lp)
             tails.append(row_tail)
@@ -133,7 +141,8 @@ def build_targets(
         lm_head.unload()
         config.stc.close()
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     out = {
         "input_ids": torch.cat(rows).to(torch.int32),
         "idx": torch.cat(idxs),
@@ -144,6 +153,7 @@ def build_targets(
         "seg_domains": seg_domains,
         "seg_sources": seg_sources,
         "topk": int(topk),
+        "valid_vocab": valid_vocab,
         "teacher": "qwen4_clean_unquantized_stream",
         "source_payload": str(in_pt),
         "selected_segments": [int(i) for i in sel],
@@ -180,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--max-tokens", type=int, default=None)
     b.add_argument("--max-segments", type=int, default=None)
     b.add_argument("--device", type=int, default=0)
+    b.add_argument("--valid-vocab", type=int, default=None)
+    b.add_argument("--raw-padded-vocab", action="store_true", default=False)
     args = ap.parse_args(argv)
     if args.cmd == "build-targets":
         print(
@@ -193,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_tokens=args.max_tokens,
                     max_segments=args.max_segments,
                     device=args.device,
+                    valid_vocab=None if args.raw_padded_vocab else args.valid_vocab,
                 ),
                 indent=1,
             )

@@ -24,7 +24,6 @@ import json
 import math
 import os
 import random
-import shutil
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -43,7 +42,8 @@ except ImportError:  # pragma: no cover - minimal CPU wheel install without torc
     load_file = None  # type: ignore[assignment]
 
 from . import accept_gate, export_stock, fp32_state
-from .atomic_io import atomic_torch_save, atomic_write_text
+from .atomic_io import atomic_torch_save, atomic_write_text, safe_rmtree
+from .kld_utils import mask_padded_vocab, resolve_valid_vocab
 
 _ModuleBase = nn.Module if nn is not None else object
 _AutogradFnBase = torch.autograd.Function if torch is not None else object
@@ -69,7 +69,8 @@ class DenseUnitLayer:
     """Reference [in, out] layer used in CPU tests."""
 
     def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None = None):
-        assert weight.dim() == 2
+        if weight.dim() != 2:
+            raise ValueError(f"DenseUnitLayer requires 2-D weight, got shape {tuple(weight.shape)}")
         self.in_features, self.out_features = weight.shape
         self.weight = weight
         self.bias = bias
@@ -79,11 +80,15 @@ class DenseUnitLayer:
         self._cached_weight = self.weight if enable else None
 
     def forward_unit(self, x: torch.Tensor) -> torch.Tensor:
-        assert x.shape[-1] == self.in_features
+        if x.shape[-1] != self.in_features:
+            raise ValueError(f"input last dim {x.shape[-1]} != in_features {self.in_features}")
         return x @ self.weight.to(x.dtype)
 
     def reconstruct_unit_weight(self) -> torch.Tensor:
-        assert tuple(self.weight.shape) == (self.in_features, self.out_features)
+        if tuple(self.weight.shape) != (self.in_features, self.out_features):
+            raise ValueError(
+                f"weight shape {tuple(self.weight.shape)} != {(self.in_features, self.out_features)}"
+            )
         return self._cached_weight if self._cached_weight is not None else self.weight
 
 
@@ -134,13 +139,15 @@ class EXL3UnitLayer:
 
     def _reconstruct_uncached(self) -> torch.Tensor:
         w = self.unit.get_weight_tensor()
-        assert tuple(w.shape) == (self.in_features, self.out_features), (
-            f"EXL3 orientation bug: {tuple(w.shape)} != [in={self.in_features}, out={self.out_features}]"
-        )
+        if tuple(w.shape) != (self.in_features, self.out_features):
+            raise ValueError(
+                f"EXL3 orientation bug: {tuple(w.shape)} != [in={self.in_features}, out={self.out_features}]"
+            )
         return w
 
     def forward_unit(self, x: torch.Tensor) -> torch.Tensor:
-        assert x.shape[-1] == self.in_features
+        if x.shape[-1] != self.in_features:
+            raise ValueError(f"input last dim {x.shape[-1]} != in_features {self.in_features}")
         in_dtype = x.dtype
         xh = x.to(torch.half).contiguous()
         if self._cached_weight is not None:
@@ -182,11 +189,15 @@ class EXL3SVHFunction(_AutogradFnBase):
         grad_x = None
         if ctx.needs_input_grad[0]:
             w = layer.reconstruct_unit_weight()
-            assert (
+            if not (
                 w.dim() == 2
                 and w.shape[0] == layer.in_features
                 and w.shape[1] == layer.out_features
-            )
+            ):
+                raise ValueError(
+                    f"reconstructed unit weight shape {tuple(w.shape)} != "
+                    f"({layer.in_features}, {layer.out_features})"
+                )
             gy_s = (grad_y.float() * svh.float()).to(w.dtype)
             gy_2d = gy_s.reshape(-1, gy_s.shape[-1])
             grad_x = (gy_2d @ w.t()).reshape(grad_y.shape[:-1] + (w.shape[0],)).to(grad_y.dtype)
@@ -221,7 +232,8 @@ def choose_seq_cap(
 def iter_chunk_logits(
     hidden: torch.Tensor, project_fn: Callable[[torch.Tensor], torch.Tensor], chunk_size: int = 256
 ):
-    assert chunk_size > 0
+    if int(chunk_size) <= 0:
+        raise ValueError(f"chunk_size must be > 0, got {chunk_size!r}")
     t = hidden.shape[0]
     for s in range(0, t, chunk_size):
         e = min(s + chunk_size, t)
@@ -251,10 +263,11 @@ def dynamic_kl_from_logits(
     gen_mask: torch.Tensor | None = None,
     student_topk: int = 0,
     eps: float = 1e-9,
+    valid_vocab: int | None = None,
 ):
     c, v = logits.shape
     dev = logits.device
-    logits = logits.float()
+    logits = mask_padded_vocab(logits.float(), valid_vocab)
     log_q_full = F.log_softmax(logits, dim=-1)
     t_idx = teacher_idx.to(dev)
     t_logp = teacher_logp.float().to(dev)
@@ -266,9 +279,11 @@ def dynamic_kl_from_logits(
     logq_t = log_q_full.gather(1, t_idx)
     q_t = logq_t.exp()
     if student_topk and student_topk > 0:
-        s_logq, s_idx = torch.topk(log_q_full, k=student_topk, dim=-1)
+        v_eff = min(int(v), int(valid_vocab)) if valid_vocab is not None else int(v)
+        k_s = min(int(student_topk), max(v_eff, 1))
+        s_logq, s_idx = torch.topk(log_q_full, k=k_s, dim=-1)
         dup = (s_idx.unsqueeze(-1) == t_idx.unsqueeze(1)).any(dim=-1)
-        v_rem = max(v - t_idx.shape[1], 1)
+        v_rem = max(v_eff - t_idx.shape[1], 1)
         p_u = p_tail / float(v_rem)
         n_nondup = (~dup).to(p_tail.dtype).sum(dim=1)
         p_s = torch.where(dup, torch.zeros_like(s_logq), p_u.unsqueeze(1).expand_as(s_logq))
@@ -314,9 +329,11 @@ def chunked_dynamic_kl_backward(
     loss_scale=None,
     do_backward=True,
     eps=1e-9,
+    valid_vocab: int | None = None,
 ) -> dict:
     """Chunked projection + Dynamic KL with backward per chunk (no full [T, V] logits)."""
-    assert hidden.dim() == 2, f"hidden must be [T, H], got {tuple(hidden.shape)}"
+    if hidden.dim() != 2:
+        raise ValueError(f"hidden must be [T, H], got {tuple(hidden.shape)}")
     t = hidden.shape[0]
     total_loss = total_kl = 0.0
     total_count = 0
@@ -338,6 +355,7 @@ def chunked_dynamic_kl_backward(
             gen_mask=tm,
             student_topk=student_topk,
             eps=eps,
+            valid_vocab=valid_vocab,
         )
         masked = row_loss * mask.to(row_loss.dtype)
         chunk_sum = masked.sum()
@@ -384,44 +402,51 @@ class _ChunkedLMHeadKL(_AutogradFnBase):
         need_svh_grad,
         need_suh_grad,
         metrics,
+        valid_vocab,
     ):
         t = hidden.shape[0]
         total_loss = total_kl = 0.0
         count = 0
         if hasattr(layer, "cache_weight"):
             layer.cache_weight(True)
-        with torch.no_grad():
-            h_det = hidden.detach()
-            sv = svh.detach()
-            sm = suh_mult.detach()
-            for s in range(0, t, chunk_size):
-                e = min(s + chunk_size, t)
-                h_scaled = h_det[s:e] * sm.to(h_det.dtype)
-                yb = layer.forward_unit(h_scaled)
-                logits = yb * sv.to(yb.dtype)
-                bias = getattr(layer, "bias", None)
-                if bias is not None:
-                    logits = logits + bias.to(logits.dtype)
-                row_loss, row_kl, mask = dynamic_kl_from_logits(
-                    logits,
-                    teacher_idx[s:e],
-                    teacher_logp[s:e],
-                    None if teacher_tail is None else teacher_tail[s:e],
-                    gen_mask=None if gen_mask is None else gen_mask[s:e],
-                    student_topk=student_topk,
+        try:
+            with torch.no_grad():
+                h_det = hidden.detach()
+                sv = svh.detach()
+                sm = suh_mult.detach()
+                for s in range(0, t, chunk_size):
+                    e = min(s + chunk_size, t)
+                    h_scaled = h_det[s:e] * sm.to(h_det.dtype)
+                    yb = layer.forward_unit(h_scaled)
+                    logits = yb * sv.to(yb.dtype)
+                    bias = getattr(layer, "bias", None)
+                    if bias is not None:
+                        logits = logits + bias.to(logits.dtype)
+                    row_loss, row_kl, mask = dynamic_kl_from_logits(
+                        logits,
+                        teacher_idx[s:e],
+                        teacher_logp[s:e],
+                        None if teacher_tail is None else teacher_tail[s:e],
+                        gen_mask=None if gen_mask is None else gen_mask[s:e],
+                        student_topk=student_topk,
+                        valid_vocab=valid_vocab,
+                    )
+                    total_loss += float((row_loss * mask.to(row_loss.dtype)).sum().double().item())
+                    total_kl += float((row_kl * mask.to(row_kl.dtype)).sum().double().item())
+                    count += int(mask.sum().item())
+                    del logits, yb
+            if count == 0:
+                raise ValueError("_ChunkedLMHeadKL scored 0 tokens (empty gen_mask or input)")
+            loss_mean = total_loss / count
+            kl_mean = total_kl / count
+            if not (math.isfinite(loss_mean) and math.isfinite(kl_mean)):
+                raise ValueError(
+                    f"_ChunkedLMHeadKL produced non-finite metrics: loss={loss_mean} kl={kl_mean}"
                 )
-                total_loss += float((row_loss * mask.to(row_loss.dtype)).sum().double().item())
-                total_kl += float((row_kl * mask.to(row_kl.dtype)).sum().double().item())
-                count += int(mask.sum().item())
-                del logits, yb
-        if count == 0:
-            raise ValueError("_ChunkedLMHeadKL scored 0 tokens (empty gen_mask or input)")
-        loss_mean = total_loss / count
-        kl_mean = total_kl / count
-        if not (math.isfinite(loss_mean) and math.isfinite(kl_mean)):
-            raise ValueError(
-                f"_ChunkedLMHeadKL produced non-finite metrics: loss={loss_mean} kl={kl_mean}"
-            )
+        except Exception:
+            if hasattr(layer, "cache_weight"):
+                layer.cache_weight(False)
+            raise
         ctx.save_for_backward(
             hidden,
             svh,
@@ -440,6 +465,7 @@ class _ChunkedLMHeadKL(_AutogradFnBase):
         ctx.has_tail = teacher_tail is not None
         ctx.has_mask = gen_mask is not None
         ctx.count = count
+        ctx.valid_vocab = valid_vocab
         if metrics is not None:
             metrics.update({"loss_mean": loss_mean, "kl_mean": kl_mean, "count": count})
         return torch.tensor(loss_mean * loss_scale, dtype=torch.float32, device=hidden.device)
@@ -455,39 +481,44 @@ class _ChunkedLMHeadKL(_AutogradFnBase):
         scale = float(grad_out.item()) * ctx.loss_scale
         if hasattr(layer, "cache_weight") and getattr(layer, "_cached_weight", None) is None:
             layer.cache_weight(True)
-        with torch.enable_grad():
-            for s in range(0, t, ctx.chunk_size):
-                e = min(s + ctx.chunk_size, t)
-                h = hidden[s:e].detach().requires_grad_(True)
-                sv = svh.detach().requires_grad_(True) if ctx.need_svh_grad else svh.detach()
-                sm = (
-                    suh_mult.detach().requires_grad_(True)
-                    if ctx.need_suh_grad
-                    else suh_mult.detach()
-                )
-                h_scaled = h * sm.to(h.dtype)
-                logits = EXL3SVHFunction.apply(h_scaled, layer, sv)
-                row_loss, _row_kl, mask = dynamic_kl_from_logits(
-                    logits,
-                    t_idx[s:e],
-                    t_logp[s:e],
-                    t_tail[s:e] if ctx.has_tail else None,
-                    gen_mask=gmask[s:e] if ctx.has_mask else None,
-                    student_topk=ctx.student_topk,
-                )
-                loss = (row_loss * mask.to(row_loss.dtype)).sum() / ctx.count
-                loss.backward()
-                grad_hidden[s:e] = h.grad
-                if ctx.need_svh_grad:
-                    grad_svh += sv.grad
-                if ctx.need_suh_grad:
-                    grad_suh += sm.grad
-                del logits, row_loss, h, sv, sm, h_scaled
-        if hasattr(layer, "cache_weight"):
-            layer.cache_weight(False)
+        try:
+            with torch.enable_grad():
+                for s in range(0, t, ctx.chunk_size):
+                    e = min(s + ctx.chunk_size, t)
+                    h = hidden[s:e].detach().requires_grad_(True)
+                    sv = svh.detach().requires_grad_(True) if ctx.need_svh_grad else svh.detach()
+                    sm = (
+                        suh_mult.detach().requires_grad_(True)
+                        if ctx.need_suh_grad
+                        else suh_mult.detach()
+                    )
+                    h_scaled = h * sm.to(h.dtype)
+                    logits = EXL3SVHFunction.apply(h_scaled, layer, sv)
+                    row_loss, _row_kl, mask = dynamic_kl_from_logits(
+                        logits,
+                        t_idx[s:e],
+                        t_logp[s:e],
+                        t_tail[s:e] if ctx.has_tail else None,
+                        gen_mask=gmask[s:e] if ctx.has_mask else None,
+                        student_topk=ctx.student_topk,
+                        valid_vocab=ctx.valid_vocab,
+                    )
+                    loss = (row_loss * mask.to(row_loss.dtype)).sum() / ctx.count
+                    loss.backward()
+                    grad_hidden[s:e] = h.grad
+                    if ctx.need_svh_grad:
+                        grad_svh += sv.grad
+                    if ctx.need_suh_grad:
+                        grad_suh += sm.grad
+                    del logits, row_loss, h, sv, sm, h_scaled
+        finally:
+            if hasattr(layer, "cache_weight"):
+                layer.cache_weight(False)
         grad_hidden = grad_hidden * scale
         if grad_svh is not None:
             grad_svh = grad_svh * scale
+            if ctx.valid_vocab is not None and 0 < int(ctx.valid_vocab) < grad_svh.numel():
+                grad_svh[int(ctx.valid_vocab) :] = 0.0
         if grad_suh is not None:
             grad_suh = grad_suh * scale
         return (
@@ -495,6 +526,7 @@ class _ChunkedLMHeadKL(_AutogradFnBase):
             None,
             grad_svh,
             grad_suh,
+            None,
             None,
             None,
             None,
@@ -521,6 +553,7 @@ def chunked_lm_head_dynamic_kl(
     loss_scale=1.0,
     metrics=None,
     suh_mult=None,
+    valid_vocab: int | None = None,
 ):
     if suh_mult is None:
         suh_mult = torch.ones(layer.in_features, dtype=torch.float32, device=hidden.device)
@@ -539,6 +572,7 @@ def chunked_lm_head_dynamic_kl(
         bool(svh.requires_grad),
         bool(suh_mult.requires_grad),
         metrics,
+        valid_vocab,
     )
 
 
@@ -574,6 +608,7 @@ def chunked_kld_eval(
     gen_mask=None,
     chunk_size=256,
     eps=1e-9,
+    valid_vocab: int | None = None,
 ) -> dict:
     t = hidden.shape[0]
     kls = []
@@ -582,16 +617,18 @@ def chunked_kld_eval(
     for s, logits in iter_chunk_logits(hidden, project_fn, chunk_size):
         e = min(s + chunk_size, t)
         tm = None if gen_mask is None else gen_mask[s:e]
+        masked_logits = mask_padded_vocab(logits, valid_vocab)
         row_loss, row_kl, mask = dynamic_kl_from_logits(
-            logits,
+            masked_logits,
             teacher_idx[s:e],
             teacher_logp[s:e],
             None if teacher_tail is None else teacher_tail[s:e],
             gen_mask=tm,
             student_topk=0,
             eps=eps,
+            valid_vocab=valid_vocab,
         )
-        pred = logits.argmax(dim=-1)
+        pred = masked_logits.argmax(dim=-1)
         agree = (pred == teacher_idx[s:e, 0].to(logits.device)).float()
         if tm is not None:
             agree = agree * tm.float()
@@ -638,7 +675,7 @@ class TrainableRMSNorm(_ModuleBase):
 
 
 class TrainableRMSNormGated(_ModuleBase):
-    """Qwen3_5RMSNormGated with FP32 master weight, exact HF math."""
+    """Qwen3_5RMSNormGated with FP32 master weight, full FP32 multiply before output cast."""
 
     def __init__(self, eps: float, weight: torch.Tensor):
         super().__init__()
@@ -650,8 +687,7 @@ class TrainableRMSNormGated(_ModuleBase):
         x = hidden_states.float()
         variance = x.pow(2).mean(-1, keepdim=True)
         x = x * torch.rsqrt(variance + self.eps)
-        x = self.weight.to(input_dtype) * x.to(input_dtype)
-        x = x * F.silu(gate.float())
+        x = (self.weight.float() * x) * F.silu(gate.float())
         return x.to(input_dtype)
 
 
@@ -682,8 +718,14 @@ def load_text_exl3_tensors(exl3_dir: str) -> dict:
 
 
 def materialize_nonquant(
-    model: nn.Module, tensors: dict, device: str, embed_device: str = "cpu"
+    model: nn.Module,
+    tensors: dict,
+    device: str,
+    embed_device: str = "cpu",
+    guard_dtype: torch.dtype | None = None,
 ) -> None:
+    if guard_dtype is None:
+        guard_dtype = torch.float16
     for name, p in list(model.named_parameters()):
         if p.device.type != "meta":
             continue
@@ -692,18 +734,20 @@ def materialize_nonquant(
             raise KeyError(f"missing non-quantized tensor {key} for HF param {name}")
         t = tensors.pop(key)
         requires_grad = p.requires_grad
-        if "embed_tokens" in name:
-            new_p = nn.Parameter(
-                t.to(dtype=torch.float16, device=embed_device), requires_grad=requires_grad
-            )
+        if "embed_tokens" in name or "backbone.embeddings" in name:
+            # Preserve native host dtype (e.g. BF16); cast once at GPU boundary in hidden_from_ids.
+            new_p = nn.Parameter(t.to(device=embed_device), requires_grad=requires_grad)
         elif "A_log" in name or "dt_bias" in name:
             new_p = nn.Parameter(
                 t.to(dtype=torch.float32, device=device), requires_grad=requires_grad
             )
         else:
-            new_p = nn.Parameter(
-                t.to(dtype=torch.float16, device=device), requires_grad=requires_grad
-            )
+            cast_t = t.to(dtype=guard_dtype, device=device)
+            if cast_t.is_floating_point() and not torch.isfinite(cast_t.float()).all().item():
+                raise ValueError(
+                    f"non-finite values in non-quantized guard {key} after cast to {guard_dtype}"
+                )
+            new_p = nn.Parameter(cast_t, requires_grad=requires_grad)
         if "." in name:
             parent_name, attr = name.rsplit(".", 1)
             parent = model.get_submodule(parent_name)
@@ -713,7 +757,11 @@ def materialize_nonquant(
 
 
 def build_student_27b(
-    hf_dir: str, exl3_dir: str, device: str = "cuda:0", embed_device: str = "cpu"
+    hf_dir: str,
+    exl3_dir: str,
+    device: str = "cuda:0",
+    embed_device: str = "cpu",
+    trust_remote_code: bool = False,
 ):
     from exllamav3 import Config
     from exllamav3.modules.quant.exl3 import LinearEXL3 as InnerEXL3
@@ -725,7 +773,7 @@ def build_student_27b(
     )
 
     t0 = time.time()
-    cfg = AutoConfig.from_pretrained(hf_dir)
+    cfg = AutoConfig.from_pretrained(hf_dir, trust_remote_code=bool(trust_remote_code))
     with torch.device("meta"):
         student = AutoModelForCausalLM.from_config(cfg, dtype=torch.float16)
     log(
@@ -855,6 +903,7 @@ def teacher_topk_from_hidden(
     topk: int = 64,
     chunk_size: int = 256,
     weight_layout: str = "out_in",
+    valid_vocab: int | None = None,
 ) -> dict:
     t = hidden.shape[0]
     idxs, logps, tails = [], [], []
@@ -862,6 +911,7 @@ def teacher_topk_from_hidden(
     for s in range(0, t, chunk_size):
         h = hidden[s : s + chunk_size].float()
         logits = h @ (w.t() if weight_layout == "out_in" else w)
+        logits = mask_padded_vocab(logits, valid_vocab)
         lp = F.log_softmax(logits, dim=-1)
         top_lp, top_i = torch.topk(lp, k=topk, dim=-1)
         tail = torch.clamp(1.0 - top_lp.exp().sum(dim=-1), min=1e-9)
@@ -902,23 +952,38 @@ def make_eval_sets(segments):
 
 class BalancedSampler:
     def __init__(self, segments, weights=None, seed=0):
+        if not segments:
+            raise ValueError("BalancedSampler requires at least one segment")
         self.rng = random.Random(seed)
         self.by_dom = defaultdict(list)
         for s in segments:
             self.by_dom[s["domain"]].append(s)
         self.domains = sorted(self.by_dom)
-        self.weights = weights or {d: 1.0 for d in self.domains}
+        self.weights = weights if weights is not None else {d: 1.0 for d in self.domains}
+        for d in self.domains:
+            w = float(self.weights.get(d, 1.0))
+            if not math.isfinite(w) or w < 0.0:
+                raise ValueError(
+                    f"BalancedSampler weight for domain {d!r} must be finite >= 0, got {w!r}"
+                )
+        tot = sum(float(self.weights.get(d, 1.0)) for d in self.domains)
+        if tot <= 0.0:
+            raise ValueError("BalancedSampler total weight across available domains must be > 0")
         self.orders = {d: [] for d in self.domains}
         self.pos = {d: 0 for d in self.domains}
 
     def next(self):
         ds = [d for d in self.domains if self.by_dom[d]]
-        tot = sum(self.weights.get(d, 1.0) for d in ds)
+        if not ds:
+            raise ValueError("BalancedSampler has no available segments")
+        tot = sum(float(self.weights.get(d, 1.0)) for d in ds)
+        if not math.isfinite(tot) or tot <= 0.0:
+            raise ValueError("BalancedSampler total domain weight must be finite and > 0")
         r = self.rng.random() * tot
         acc = 0.0
         chosen = ds[-1]
         for d in ds:
-            acc += self.weights.get(d, 1.0)
+            acc += float(self.weights.get(d, 1.0))
             if r <= acc:
                 chosen = d
                 break
@@ -933,7 +998,13 @@ class BalancedSampler:
 
 
 @_no_grad
-def evaluate_domains(student_hidden_fn, project_fn, eval_sets, chunk_size: int = 256) -> dict:
+def evaluate_domains(
+    student_hidden_fn,
+    project_fn,
+    eval_sets,
+    chunk_size: int = 256,
+    valid_vocab: int | None = None,
+) -> dict:
     per_domain = {}
     pooled = []
     for domain, batches in eval_sets.items():
@@ -945,16 +1016,18 @@ def evaluate_domains(student_hidden_fn, project_fn, eval_sets, chunk_size: int =
             for s, logits in iter_chunk_logits(hidden, project_fn, chunk_size):
                 e = min(s + chunk_size, t)
                 tm = b["gen_mask"][s:e].bool()
+                masked_logits = mask_padded_vocab(logits, valid_vocab)
                 _rl, row_kl, mask = dynamic_kl_from_logits(
-                    logits,
+                    masked_logits,
                     b["idx"][s:e],
                     b["logp"][s:e],
                     None if b.get("tail") is None else b["tail"][s:e],
                     gen_mask=tm,
                     student_topk=0,
+                    valid_vocab=valid_vocab,
                 )
                 kls.append(row_kl[mask].cpu())
-                pred = logits.argmax(dim=-1)
+                pred = masked_logits.argmax(dim=-1)
                 agree = (pred == b["idx"][s:e, 0].to(logits.device)).float() * mask.float()
                 top1_ok += float(agree.sum().item())
                 top1_n += int(mask.sum().item())
@@ -966,7 +1039,14 @@ def evaluate_domains(student_hidden_fn, project_fn, eval_sets, chunk_size: int =
 
 
 @_no_grad
-def eval_student_27b(student, exl3_modules, eval_segs, device="cuda:0", chunk_size=256):
+def eval_student_27b(
+    student,
+    exl3_modules,
+    eval_segs,
+    device="cuda:0",
+    chunk_size=256,
+    valid_vocab: int | None = None,
+):
     lm_head = exl3_modules["lm_head"]
     was_training = student.training
     student.eval()
@@ -981,7 +1061,9 @@ def eval_student_27b(student, exl3_modules, eval_segs, device="cuda:0", chunk_si
     eval_sets = make_eval_sets(eval_segs)
     lm_head.unit_layer.cache_weight(True)
     try:
-        res = evaluate_domains(hidden_fn, project_fn, eval_sets, chunk_size=chunk_size)
+        res = evaluate_domains(
+            hidden_fn, project_fn, eval_sets, chunk_size=chunk_size, valid_vocab=valid_vocab
+        )
     finally:
         lm_head.unit_layer.cache_weight(False)
         student.train(was_training)
@@ -1092,6 +1174,8 @@ def train_student_27b(
     mid_steps: tuple[int, ...] = (48,),
     eval_fn: Callable[[int], dict] | None = None,
     eval_steps: tuple[int, ...] = (),
+    device: str = "cuda:0",
+    valid_vocab: int | None = None,
 ) -> tuple[list, dict, list[int]]:
     lm_head = exl3_modules["lm_head"]
     has_rollouts = any(str(s.get("domain", "")).startswith("rollout_") for s in train_segs)
@@ -1142,22 +1226,23 @@ def train_student_27b(
                 ids, idx, logp, tail = ids[:cap], idx[:cap], logp[:cap], tail[:cap]
                 gm = gm[:cap].clone()
                 gm[-1] = False
-            ids = ids.to("cuda:0")
-            hidden = hidden_from_ids(student, ids, device="cuda:0")
+            ids = ids.to(device)
+            hidden = hidden_from_ids(student, ids, device=device)
             metrics = {}
             loss = chunked_lm_head_dynamic_kl(
                 hidden,
                 lm_head.unit_layer,
                 lm_head.svh,
-                idx.to("cuda:0"),
-                logp.to("cuda:0"),
-                tail.to("cuda:0"),
-                gm.to("cuda:0"),
+                idx.to(device),
+                logp.to(device),
+                tail.to(device),
+                gm.to(device),
                 chunk_size=cfg.lm_head_chunk,
                 student_topk=cfg.student_topk,
                 loss_scale=1.0 / cfg.grad_accum,
                 metrics=metrics,
                 suh_mult=lm_head.suh_mult,
+                valid_vocab=valid_vocab,
             )
             loss.backward()
             step_loss += metrics["loss_mean"]
@@ -1165,6 +1250,12 @@ def train_student_27b(
             step_cnt += metrics["count"]
             del hidden, loss
         mean_step_loss = step_loss / cfg.grad_accum
+        if (
+            valid_vocab is not None
+            and lm_head.svh.grad is not None
+            and 0 < int(valid_vocab) < lm_head.svh.numel()
+        ):
+            lm_head.svh.grad[int(valid_vocab) :] = 0.0
         trainable = [p for p in student.parameters() if p.requires_grad]
         gn_val, stepped = guarded_optimizer_step(opt, trainable, cfg.grad_clip, mean_step_loss)
         if not stepped:
@@ -1249,26 +1340,76 @@ def guarded_optimizer_step(
 # ---------------------------------------------------------------------------------------------
 
 
+def _truncate_eval_segments_27b(eval_segs: list[dict], seq_cap: int) -> list[dict]:
+    out = []
+    for s in eval_segs:
+        if len(s["input_ids"]) > seq_cap:
+            s = dict(s)
+            for k in ("input_ids", "idx", "logp", "tail", "gen_mask"):
+                s[k] = s[k][:seq_cap]
+            s["gen_mask"] = s["gen_mask"].clone()
+            s["gen_mask"][-1] = False
+        if int(s["gen_mask"].bool().sum().item()) > 0:
+            out.append(s)
+    if not out:
+        raise ValueError(
+            f"all eval segments had 0 masked tokens after truncation to seq_cap={seq_cap}"
+        )
+    return out
+
+
+def _check_teacher_vocab_alignment(payload: dict, valid_vocab: int | None, label: str) -> None:
+    if "valid_vocab" in payload:
+        p_vv = payload.get("valid_vocab")
+        if p_vv != valid_vocab:
+            raise ValueError(
+                f"{label} payload valid_vocab={p_vv!r} does not match student valid_vocab={valid_vocab!r}; "
+                "regenerate targets with matching masking or pass --raw-padded-vocab / --valid-vocab"
+            )
+
+
 def run_recovery(args) -> dict:
-    from . import calibrate
+    from . import calibrate, eval_suite
 
     os.makedirs(args.work_dir, exist_ok=True)
     if args.export and args.out_dir and os.path.exists(args.out_dir):
         # Fail fast before training: export_patched_model refuses to overwrite an existing
         # directory, and the cleanup path must never delete a pre-existing user directory.
         raise FileExistsError(f"export out_dir already exists: {args.out_dir}")
+    device = str(getattr(args, "device", "cuda:0") or "cuda:0")
+    trust_remote_code = bool(getattr(args, "trust_remote_code", False))
+    raw_padded = bool(getattr(args, "raw_padded_vocab", False))
+    # Pre-check tokenizer before spending GPU hours (prevents post-training verify_stock_load failure).
+    pre_tok = None
+    if (
+        getattr(args, "export", False)
+        and getattr(args, "exl3_dir", None)
+        and Path(args.exl3_dir).is_dir()
+    ):
+        pre_tok = eval_suite.load_hf_tokenizer(args.exl3_dir, trust_remote_code=trust_remote_code)
     calibrate.set_deterministic(args.seed)
     train_payload = torch.load(args.calib_train, map_location="cpu", weights_only=True)
     eval_payload = torch.load(args.calib_eval, map_location="cpu", weights_only=True)
+    req_valid_vocab = getattr(args, "valid_vocab", None)
+    if raw_padded:
+        valid_vocab = None
+    elif req_valid_vocab is not None:
+        valid_vocab = int(req_valid_vocab)
+    elif "valid_vocab" in train_payload:
+        valid_vocab = train_payload["valid_vocab"]
+    else:
+        valid_vocab = None
+    _check_teacher_vocab_alignment(train_payload, valid_vocab, "calib_train")
+    _check_teacher_vocab_alignment(eval_payload, valid_vocab, "calib_eval")
     train_segs = slice_segments(train_payload)
     eval_segs = slice_segments(eval_payload)
     rollout_segs = []
     if args.rollout_targets:
         if not os.path.exists(args.rollout_targets):
             raise FileNotFoundError(f"rollout targets file not found: {args.rollout_targets}")
-        rollout_segs = slice_segments(
-            torch.load(args.rollout_targets, map_location="cpu", weights_only=True)
-        )
+        rollout_payload = torch.load(args.rollout_targets, map_location="cpu", weights_only=True)
+        _check_teacher_vocab_alignment(rollout_payload, valid_vocab, "rollout_targets")
+        rollout_segs = slice_segments(rollout_payload)
         train_segs = train_segs + rollout_segs
     else:
         log("rollout targets not provided; training golden only")
@@ -1291,25 +1432,47 @@ def run_recovery(args) -> dict:
         alpha_fallback=tuple(args.alpha_fallback),
     )
     cfg.validate()
+    eval_segs = _truncate_eval_segments_27b(eval_segs, int(cfg.seq_cap))
     log(
         f"stabilized config: lr_svh={cfg.lr_svh} lr_norm={cfg.lr_norm} warmup={cfg.warmup_frac} "
         f"grad_clip={cfg.grad_clip} seq_cap={cfg.seq_cap} steps={args.steps} "
-        f"grad_accum={cfg.grad_accum} alphas={cfg.alpha_fallback}"
+        f"grad_accum={cfg.grad_accum} alphas={cfg.alpha_fallback} device={device} "
+        f"valid_vocab={valid_vocab}"
     )
 
     student, exl3_modules, norm_modules, _svh, _norm = build_student_27b(
         args.hf_dir,
         args.exl3_dir,
-        device="cuda:0",
+        device=device,
         embed_device="cpu",
+        trust_remote_code=trust_remote_code,
     )
+    expected_recurrent_layers = (
+        sum(
+            1
+            for layer in getattr(getattr(student, "model", None), "layers", [])
+            if hasattr(layer, "linear_attn")
+        )
+        or 48
+    )
+    if valid_vocab is None and not raw_padded and pre_tok is not None:
+        lm_out = int(exl3_modules["lm_head"].unit_layer.out_features)
+        # Only infer valid_vocab automatically if teacher payloads didn't specify one and user asked.
+        _ = resolve_valid_vocab(tokenizer=pre_tok, vocab_size=lm_out)
     orig_params = snapshot_params(exl3_modules, norm_modules)
 
     t0 = time.time()
     before = None
     if args.eval:
         log("evaluating before recovery")
-        before = eval_student_27b(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+        before = eval_student_27b(
+            student,
+            exl3_modules,
+            eval_segs,
+            device=device,
+            chunk_size=args.lm_head_chunk,
+            valid_vocab=valid_vocab,
+        )
         p = before["pooled"]
         log(
             f"before: pooled mean={p['mean']:.5f} median={p['median']:.5f} "
@@ -1326,7 +1489,14 @@ def run_recovery(args) -> dict:
     eval_steps = tuple(int(x) for x in str(args.mid_eval_steps).split(",") if x.strip())
 
     def mid_eval_fn(step_idx: int):
-        return eval_student_27b(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+        return eval_student_27b(
+            student,
+            exl3_modules,
+            eval_segs,
+            device=device,
+            chunk_size=args.lm_head_chunk,
+            valid_vocab=valid_vocab,
+        )
 
     history, mid_evals, saved_mid_steps = train_student_27b(
         student,
@@ -1340,6 +1510,8 @@ def run_recovery(args) -> dict:
         mid_steps=mid_steps,
         eval_fn=mid_eval_fn if args.eval else None,
         eval_steps=eval_steps,
+        device=device,
+        valid_vocab=valid_vocab,
     )
     peak = round(torch.cuda.max_memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0.0
     log(f"training peak VRAM (allocated) {peak} GB")
@@ -1355,7 +1527,14 @@ def run_recovery(args) -> dict:
     if args.eval and before is not None:
 
         def eval_fn():
-            return eval_student_27b(student, exl3_modules, eval_segs, chunk_size=args.lm_head_chunk)
+            return eval_student_27b(
+                student,
+                exl3_modules,
+                eval_segs,
+                device=device,
+                chunk_size=args.lm_head_chunk,
+                valid_vocab=valid_vocab,
+            )
 
         def apply_fn(params):
             apply_params(exl3_modules, norm_modules, params)
@@ -1448,7 +1627,13 @@ def run_recovery(args) -> dict:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             # verify stock load on GPU (hard invariant: export is invalid if this fails)
-            ver = export_stock.verify_stock_load(args.out_dir, device="cuda:0")
+            ver = export_stock.verify_stock_load(
+                args.out_dir,
+                device=device,
+                expected_recurrent_layers=expected_recurrent_layers,
+                trust_remote_code=trust_remote_code,
+                valid_vocab=valid_vocab,
+            )
             gate_res["stock_load_verify"] = ver
             log(
                 f"stock load verify ok: forward_ok={ver.get('forward_ok')} "
@@ -1462,7 +1647,7 @@ def run_recovery(args) -> dict:
             # Never leave a partial/unverified export directory behind; never delete a
             # pre-existing directory (out_dir_existed guards FileExistsError data loss).
             if not out_dir_existed:
-                shutil.rmtree(args.out_dir, ignore_errors=True)
+                safe_rmtree(args.out_dir, ignore_errors=True)
     elif args.export:
         log("GATE FAILED: not exporting OnQ model; Stage 1 checkpoint retained")
         apply_params(exl3_modules, norm_modules, orig_params)
@@ -1561,6 +1746,20 @@ def main(argv: list[str] | None = None) -> int:
         help="minimum relative pooled mean KLD drop required by strict_gate",
     )
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        default=False,
+        help="allow executing custom tokenizer/model code from hf-dir/exl3-dir (audit repo first)",
+    )
+    ap.add_argument("--valid-vocab", type=int, default=None)
+    ap.add_argument(
+        "--raw-padded-vocab",
+        action="store_true",
+        default=False,
+        help="score over all raw padded vocab columns (for challenge score.py parity)",
+    )
     ap.add_argument("--no-eval", dest="eval", action="store_false", default=True)
     ap.add_argument("--no-export", dest="export", action="store_false", default=True)
     args = ap.parse_args(argv)

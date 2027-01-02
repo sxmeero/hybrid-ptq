@@ -1,6 +1,6 @@
 # Adding a New Model Family
 
-Adding support for a new architecture (such as `Nemotron-3.5-Bolt-74B-A9B`, `NemoChonk-Nano-95B`, Llama-4, Gemma-4, or DeepSeek-MoE) requires **two files and zero core rewrites**.
+Adding support for a new architecture (such as `Nemotron-3.5-Bolt-74B-A9B`, Llama-4, Gemma-4, or DeepSeek-MoE) requires **two files and zero core rewrites**.
 
 ## Step 1: Write `hybrid_ptq/adapters/<arch>.py`
 
@@ -19,7 +19,7 @@ Copy `hybrid_ptq/priors/qwen3_hybrid.json` (dense/hybrid) or `hybrid_ptq/priors/
 
 - **Byte model:** For MoE models with thousands of routed expert linears, always set `"overhead_mode": "analytic_suh_svh"` and `"include_nonquant_guards": true` (flat per-tensor overhead massively overcounts small routed experts).
 - **Mandatory floors:** Keep `head_bits >= 6.0`, `mtp_bits >= 5.0`, `embed_bits = 16.0` (host RAM), routers/norms in FP16, and `A_log`/`dt_bias` + `gdn_recurrent_dtype` in **FP32**.
-- **MoE throughput tip:** Stock ExLlamaV3's fused `MultiLinearEXL3` fast path benefits from uniform per-layer routed-expert bitrates—consider grouping routed expert bitrates per layer when tuning for maximum decode speed.
+- **MoE throughput tip:** Stock ExLlamaV3's batched `BC_BlockSparseMLP` fast path requires `K_gate == K_up` on gated MoEs (`exllamav3#502`) and uniform per-layer routed-expert bitrates—group routed expert bitrates homogeneously per layer (`(K_gu, K_down)`) for maximum decode speed.
 
 ## Step 3: Validate Locally on CPU
 
@@ -36,5 +36,5 @@ hybrid-ptq compile --model-dir ./hf_model --adapter <arch> \
 ## Step 4: Optional Calibration & `OnQ-Scale` on a 24 GB GPU
 
 1. Run `hybrid-ptq calibrate role-swap --pooled` + `calibrate fit-prior` on a small quantized base to replace prior guesses with empirical `delta_kld / (params / 1e8)` sensitivities.
-2. Always use 2,048-token calibration rows, unweighted per-expert `H_in` (not `g²` router-weighted), clean teacher-forced Hessians (never quantized `X_q`), and deterministic CUDA flags (`calibrate lock`).
+2. Use diverse 2,048-token calibration rows (optionally appending `>= 25%` 4,096-token rows on top rather than halving topic count), unweighted per-expert `H_in` (or upstream `-mae` affinity weighting A/B-tested on `exllamav3 >= 1.8.0`, never naive `g²` router-weighted `H_in`), clean teacher-forced Hessians (never quantized `X_q`), and deterministic CUDA flags (`calibrate lock`).
 3. Run a 2-step `OnQ-Scale` probe first to confirm stock-EXL3 forward parity (`top1 >= 0.95`, `top1_logp_mae <= 0.03`) and peak VRAM before launching an 80-step run.

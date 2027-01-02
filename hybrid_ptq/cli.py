@@ -89,6 +89,8 @@ def cmd_calibrate(argv: list[str]) -> int:
         import json
         from pathlib import Path
 
+        from .core.atomic_io import atomic_write_text
+
         ap = argparse.ArgumentParser(
             description="Fit prior role weights from a role-swap probe JSON"
         )
@@ -101,7 +103,7 @@ def cmd_calibrate(argv: list[str]) -> int:
         results = json.loads(Path(args.probe_json).read_text(encoding="utf-8"))
         fit = calibrate.fit_prior_from_probe(results, prior, n_layers=args.n_layers)
         new_prior = calibrate.apply_fit_to_prior(prior, fit, results)
-        Path(args.out).write_text(json.dumps(new_prior, indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(args.out, json.dumps(new_prior, indent=2) + "\n")
         print(
             json.dumps(
                 {

@@ -14,15 +14,28 @@ import gc
 import json
 import math
 import os
-import shutil
+import re
 import tempfile
 import time
 from pathlib import Path
 
 from . import calibrate
+from .atomic_io import atomic_save_file, atomic_write_text, safe_rmtree
 from .export_stock import analyze_exl3, get_exllamav3_version
 
 EXPECTED_EXLLAMAV3 = "1.7.6"
+RECOMMENDED_EXLLAMAV3 = "1.8.0"
+_SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def parse_semver(ver: str | None) -> tuple[int, int, int] | None:
+    """Parse leading ``v?MAJOR.MINOR[.PATCH]`` tuple from a version or git-describe string."""
+    if not ver:
+        return None
+    m = _SEMVER_RE.match(str(ver))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
 
 
 def check_exllamav3_api(expected: str = EXPECTED_EXLLAMAV3) -> dict:
@@ -74,48 +87,56 @@ def check_exllamav3_api(expected: str = EXPECTED_EXLLAMAV3) -> dict:
     info = {
         "version": version,
         "expected": expected,
+        "recommended": RECOMMENDED_EXLLAMAV3,
         "git_describe": git_describe,
         "api_ok": True,
         "flags": flags,
         "torch": torch.__version__,
     }
-    if expected and version and not str(version).lstrip("v").startswith(str(expected)):
-        info["version_mismatch"] = True
+    if expected and version:
+        v_cur = parse_semver(version)
+        v_min = parse_semver(expected)
+        if v_min is not None:
+            if v_cur is None or v_cur < v_min:
+                info["version_mismatch"] = True
+        elif not str(version).lstrip("v").startswith(str(expected)):
+            info["version_mismatch"] = True
     return info
 
 
 def make_probe_dir(dir_: str) -> str:
     """Probe dir containing a tiny 'hin' file so convert_model selects precomputed-Hessian mode."""
     import torch
-    from safetensors.torch import save_file
 
     probe_dir = os.path.join(dir_, "probe")
     os.makedirs(probe_dir, exist_ok=True)
     probe = os.path.join(probe_dir, "model.language_model.layers.0.input.safetensors")
     if not os.path.exists(probe):
-        save_file({"hin": torch.zeros(1, dtype=torch.float32)}, probe)
+        atomic_save_file({"hin": torch.zeros(1, dtype=torch.float32)}, probe)
     return probe_dir
 
 
 def validate_invariants(
     head_bits: float,
     embed_bits: float,
-    mtp_bits: float,
+    mtp_bits: float | None,
     codebook: str,
     bits: float | None = None,
     vision_bits: float | None = None,
+    allow_below_floor: bool = False,
 ) -> None:
     if codebook != "mul1":
         raise ValueError(f"only stock mul1 codebook allowed, got {codebook!r}")
     hb = float(head_bits)
     eb = float(embed_bits)
-    mb = float(mtp_bits)
-    if not math.isfinite(hb) or hb < 6.0 - 1e-9:
+    if not math.isfinite(hb) or hb <= 0.0 or (not allow_below_floor and hb < 6.0 - 1e-9):
         raise ValueError(f"lm_head floor violated: -hb {head_bits} < 6")
     if not math.isfinite(eb) or abs(eb - 16.0) > 1e-9:
         raise ValueError(f"embed must be host BF16 (-eb 16), got {embed_bits}")
-    if not math.isfinite(mb) or mb < 5.0 - 1e-9:
-        raise ValueError(f"MTP floor violated: -mb {mtp_bits} < 5")
+    if mtp_bits is not None:
+        mb = float(mtp_bits)
+        if not math.isfinite(mb) or mb < 5.0 - 1e-9:
+            raise ValueError(f"MTP floor violated: -mb {mtp_bits} < 5")
     if bits is not None:
         bf = float(bits)
         if not math.isfinite(bf) or bf <= 0.0:
@@ -133,15 +154,22 @@ def build_convert_argv(
     bits: float,
     recipe: str | None,
     head_bits: float = 6.0,
-    mtp_bits: float = 5.0,
+    mtp_bits: float | None = 5.0,
     embed_bits: float = 16.0,
     codebook: str = "mul1",
     vision_bits: float | None = None,
     device: int = 0,
     extra: list[str] | None = None,
+    allow_below_floor: bool = False,
 ) -> list[str]:
     validate_invariants(
-        head_bits, embed_bits, mtp_bits, codebook, bits=bits, vision_bits=vision_bits
+        head_bits,
+        embed_bits,
+        mtp_bits,
+        codebook,
+        bits=bits,
+        vision_bits=vision_bits,
+        allow_below_floor=allow_below_floor,
     )
     argv = [
         "-i",
@@ -154,8 +182,10 @@ def build_convert_argv(
         str(bits),
         "-hb",
         str(head_bits),
-        "-mb",
-        str(mtp_bits),
+    ]
+    if mtp_bits is not None:
+        argv += ["-mb", str(mtp_bits)]
+    argv += [
         "-eb",
         str(int(embed_bits)),
         "-cb",
@@ -179,7 +209,7 @@ def streamed_convert(
     bits: float,
     recipe: str | None = None,
     head_bits: float = 6.0,
-    mtp_bits: float = 5.0,
+    mtp_bits: float | None = 5.0,
     embed_bits: float = 16.0,
     codebook: str = "mul1",
     stream_repo: str = calibrate.REPO_ID,
@@ -189,13 +219,20 @@ def streamed_convert(
     vision_bits: float | None = None,
     extra: list[str] | None = None,
     resident_cap_gb: float | None = None,
+    allow_below_floor: bool = False,
 ) -> dict:
     """Run ExLlamaV3 convert_model with 1-file FIFO streaming challenge Hessians."""
     import torch
     from exllamav3.conversion import convert_model as cm
 
     validate_invariants(
-        head_bits, embed_bits, mtp_bits, codebook, bits=bits, vision_bits=vision_bits
+        head_bits,
+        embed_bits,
+        mtp_bits,
+        codebook,
+        bits=bits,
+        vision_bits=vision_bits,
+        allow_below_floor=allow_below_floor,
     )
     if resident_cap_gb is not None and (
         not math.isfinite(float(resident_cap_gb)) or float(resident_cap_gb) <= 0.0
@@ -226,6 +263,7 @@ def streamed_convert(
             vision_bits,
             device,
             extra,
+            allow_below_floor=allow_below_floor,
         )
         args = cm.parser.parse_args(argv)
         args.hessians = make_probe_dir(run_tmp)
@@ -247,7 +285,7 @@ def streamed_convert(
         torch.set_grad_enabled(prev_grad)
         cm.get_H_data = orig_get_h
         if os.path.isdir(run_tmp):
-            shutil.rmtree(run_tmp, ignore_errors=True)
+            safe_rmtree(run_tmp, ignore_errors=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -292,9 +330,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--recipe", default=None)
     ap.add_argument("--head-bits", type=float, default=6.0)
     ap.add_argument("--mtp-bits", type=float, default=5.0)
+    ap.add_argument(
+        "--no-mtp",
+        action="store_true",
+        default=False,
+        help="omit -mb for models without built-in MTP layers (e.g. Nemotron Bolt-74B)",
+    )
     ap.add_argument("--embed-bits", type=float, default=16.0)
     ap.add_argument("--codebook", default="mul1")
     ap.add_argument("--vision-bits", type=float, default=None)
+    ap.add_argument(
+        "--allow-below-floor",
+        action="store_true",
+        default=False,
+        help="explicitly allow head_bits < 6.0 for ablations",
+    )
     ap.add_argument("--stream-repo", default=calibrate.REPO_ID)
     ap.add_argument("--stream-prefix", default=calibrate.PREFIX)
     ap.add_argument("--stream-tmp", default=None)
@@ -308,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if not info.get("version_mismatch") else 2
     if not (args.hf_dir and args.work_dir and args.out_dir):
         ap.error("--hf-dir --work-dir --out-dir required")
+    mtp_bits = None if args.no_mtp else args.mtp_bits
     res = streamed_convert(
         args.hf_dir,
         args.work_dir,
@@ -315,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
         args.bits,
         args.recipe,
         args.head_bits,
-        args.mtp_bits,
+        mtp_bits,
         args.embed_bits,
         args.codebook,
         args.stream_repo,
@@ -324,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         args.device,
         args.vision_bits,
         resident_cap_gb=args.resident_cap_gb,
+        allow_below_floor=bool(args.allow_below_floor),
     )
     print(
         json.dumps(
@@ -344,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     if args.out_json:
-        Path(args.out_json).write_text(json.dumps(res, indent=1), encoding="utf-8")
+        atomic_write_text(args.out_json, json.dumps(res, indent=1))
     return 0
 
 
