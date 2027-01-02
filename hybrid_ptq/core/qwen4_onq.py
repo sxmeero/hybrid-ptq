@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import calibrate, export_stock, fp32_state
+from . import calibrate, export_stock, fp32_state, moe_autograd, tbptt_cache
 from .atomic_io import atomic_torch_save, atomic_write_text, safe_rmtree
 from .kld_utils import mask_padded_vocab
 from .onq_trainer import (
@@ -37,10 +37,12 @@ from .onq_trainer import (
     EXL3UnitLayer,
     RecoverConfig,
     _check_teacher_vocab_alignment,
+    apply_dense_anchor_l2,
     apply_params,
     chunked_lm_head_dynamic_kl,
     cosine_lr,
     evaluate_domains,
+    filter_nonzero_mask_segments,
     guarded_optimizer_step,
     make_eval_sets,
     make_optimizer,
@@ -113,8 +115,14 @@ class TrainableRMSNormGatedQ4(nn.Module):
         return x.to(input_dtype)
 
 
-class Qwen4RoutedExpertsEXL3(nn.Module):
-    """Vectorised top-k routed MoE bank backed by per-expert EXL3LinearModule weights."""
+class Qwen4RoutedExpertsEXL3(moe_autograd.RoutedMoEEXL3Bank):
+    """Tiled power-of-2 bucketed ``torch.bmm`` MoE bank with exact autograd (B4 fix).
+
+    When ``freeze=True``, routed expert ``.svh`` parameters are frozen WITHOUT wrapping forward
+    in ``torch.no_grad()``, so exact ``grad_x`` and ``grad_top_k_weights`` flow through all 40
+    MoE layers.  When ``freeze=False``, packed FP32 ``.svh`` masters are updated via
+    ``SparseMaskedExpertAdamW`` (hits_e >= N_min).
+    """
 
     def __init__(
         self,
@@ -125,52 +133,21 @@ class Qwen4RoutedExpertsEXL3(nn.Module):
         hidden_size: int,
         intermediate_size: int,
         freeze: bool = False,
+        tile_size: int = 128,
+        min_bucket: int = 8,
     ):
-        super().__init__()
-        self.gates = gates
-        self.ups = ups
-        self.downs = downs
-        self.num_experts = len(gates)
-        self.top_k = int(top_k)
-        self.hidden_size = int(hidden_size)
-        self.intermediate_size = int(intermediate_size)
-        self.freeze = bool(freeze)
-
-    def forward(
-        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
-    ) -> torch.Tensor:
-        if self.freeze:
-            with torch.no_grad():
-                return self._forward_impl(hidden_states, top_k_index, top_k_weights)
-        return self._forward_impl(hidden_states, top_k_index, top_k_weights)
-
-    def _forward_impl(
-        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
-    ) -> torch.Tensor:
-        T, H = hidden_states.shape
-        flat_e = top_k_index.reshape(-1)
-        flat_w = top_k_weights.reshape(-1)
-        order = torch.argsort(flat_e)
-        counts = torch.bincount(flat_e, minlength=self.num_experts).tolist()
-        token_pos = torch.arange(T, device=hidden_states.device, dtype=torch.long)
-        token_pos = token_pos.unsqueeze(1).expand(T, top_k_index.shape[1]).reshape(-1)
-        final = torch.zeros_like(hidden_states)
-        start = 0
-        for e, c in enumerate(counts):
-            c = int(c)
-            if c <= 0:
-                continue
-            sel = order[start : start + c]
-            start += c
-            tok = token_pos[sel]
-            x = hidden_states[tok]
-            g = self.gates[e](x)
-            u = self.ups[e](x)
-            act = F.silu(g.float()).to(g.dtype) * u
-            y = self.downs[e](act)
-            w = flat_w[sel].unsqueeze(-1).to(y.dtype)
-            final.index_add_(0, tok, (y * w).to(final.dtype))
-        return final
+        super().__init__(
+            ups=ups,
+            downs=downs,
+            gates=gates,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            activation="swiglu",
+            freeze=freeze,
+            tile_size=tile_size,
+            min_bucket=min_bucket,
+        )
 
 
 class Qwen4NgramEmbeddingEXL3(nn.Module):
@@ -192,12 +169,37 @@ class Qwen4NgramEmbeddingEXL3(nn.Module):
         self.heads_per_ngram = int(heads_per_ngram)
         self.ngram_size = int(ngram_size)
         self.ple_embed_dim = int(ple_embed_dim)
+        self._active_prefix_ids: torch.Tensor | None = None
 
-    def forward(self, input_ids: torch.Tensor, cache=None) -> torch.Tensor:
-        if cache is not None:
-            raise NotImplementedError("Qwen4 OnQ trains full segments without KV cache")
+    def set_prefix_ids(self, prefix_ids: torch.Tensor | None) -> None:
+        """Set real trailing token history ``[B, context_len]`` for continuation chunks."""
+        self._active_prefix_ids = (
+            None if prefix_ids is None else prefix_ids.detach().to("cpu", torch.int64).contiguous()
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        cache=None,
+        prefix_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         ids = input_ids.to("cpu", torch.int64).contiguous()
-        pad = ids.new_full((ids.shape[0], self.context_len), self.eos_token_id)
+        pref = prefix_ids
+        if pref is None and cache is not None and hasattr(cache, "get_ple_ngram_prefix_ids"):
+            pref = cache.get_ple_ngram_prefix_ids(batch_size=int(ids.shape[0]))
+        if pref is None:
+            pref = self._active_prefix_ids
+        if pref is not None:
+            pad = pref.to("cpu", torch.int64).contiguous()
+            if pad.dim() == 1:
+                pad = pad.unsqueeze(0)
+            if int(pad.shape[0]) != int(ids.shape[0]) or int(pad.shape[1]) != self.context_len:
+                raise ValueError(
+                    f"PLE prefix_ids shape {tuple(pad.shape)} != "
+                    f"({int(ids.shape[0])}, {self.context_len})"
+                )
+        else:
+            pad = ids.new_full((ids.shape[0], self.context_len), self.eos_token_id)
         hist = torch.cat([pad, ids], dim=1)
         with torch.no_grad():
             emb = self.ng.forward(hist, {})
@@ -310,7 +312,8 @@ def build_exl3_ngram(exl3_dir: str, device: str = "cuda:0", text_cfg=None):
         eos_token_id=np_cfg["eos_token_id"],
         stream_from_disk=False,
     )
-    ng.load(torch.device(device))
+    with torch.inference_mode():
+        ng.load(torch.device(device))
     return cfg, ng
 
 
@@ -491,16 +494,29 @@ def build_student_qwen4(
     for p in student.parameters():
         p.requires_grad_(False)
     svh_params, norm_params = [], []
+    routed_banks: list[Qwen4RoutedExpertsEXL3] = [
+        m for m in student.modules() if isinstance(m, Qwen4RoutedExpertsEXL3)
+    ]
     n_routed_frozen = 0
     for key, m in exl3_modules.items():
-        if freeze_routed_experts and ".mlp.experts." in key:
+        if ".mlp.experts." in key:
+            # Routed experts never enter dense AdamW; packed .svh masters are trained
+            # exclusively by SparseMaskedExpertAdamW when freeze_routed_experts=False.
             m.svh.requires_grad_(False)
             m.suh_mult.requires_grad_(False)
-            n_routed_frozen += 1
+            if freeze_routed_experts:
+                n_routed_frozen += 1
             continue
         m.svh.requires_grad_(True)
         m.suh_mult.requires_grad_(True)
         svh_params.extend([m.svh, m.suh_mult])
+    for bank in routed_banks:
+        req = not freeze_routed_experts
+        if bank.svh_gate is not None:
+            bank.svh_gate.requires_grad_(req)
+        bank.svh_up.requires_grad_(req)
+        bank.svh_down.requires_grad_(req)
+    student._routed_banks = routed_banks
     for m in norm_modules.values():
         m.weight.requires_grad_(True)
         norm_params.append(m.weight)
@@ -525,15 +541,78 @@ def build_student_qwen4(
     return student, exl3_modules, norm_modules, svh_params, norm_params
 
 
-def hidden_from_ids_qwen4(student, ids: torch.Tensor, device: str = "cuda:0") -> torch.Tensor:
+def sync_all_routed_svh_to_experts(student) -> int:
+    """Copy packed FP32 master ``.svh`` from every MoE bank back to individual EXL3 modules."""
+    n = 0
+    for m in student.modules():
+        if isinstance(m, Qwen4RoutedExpertsEXL3):
+            m.sync_svh_to_experts()
+            n += 1
+    return n
+
+
+def sync_all_routed_svh_from_experts(student) -> int:
+    """Refresh packed FP32 master ``.svh`` in every MoE bank from individual EXL3 modules."""
+    n = 0
+    for m in student.modules():
+        if isinstance(m, Qwen4RoutedExpertsEXL3):
+            m.sync_svh_from_experts()
+            n += 1
+    return n
+
+
+def _set_student_ple_prefix(student, prefix_ids: torch.Tensor | None) -> None:
+    for m in student.modules():
+        if isinstance(m, Qwen4NgramEmbeddingEXL3):
+            m.set_prefix_ids(prefix_ids)
+
+
+def hidden_from_ids_qwen4(
+    student,
+    ids: torch.Tensor,
+    device: str = "cuda:0",
+    *,
+    prefix_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
     if ids.dim() == 2:
         ids = ids[0]
     emb = student.model.embed_tokens
     x = F.embedding(ids.to(emb.weight.device), emb.weight)
     x = x.to(device=device, dtype=torch.float16).unsqueeze(0)
     ids_dev = ids.to(device).unsqueeze(0)
-    out = student.model(inputs_embeds=x, ple_input_ids=ids_dev, use_cache=False)
-    return out.last_hidden_state[0]
+    _set_student_ple_prefix(student, prefix_ids)
+    try:
+        out = student.model(inputs_embeds=x, ple_input_ids=ids_dev, use_cache=False)
+        return out.last_hidden_state[0]
+    finally:
+        _set_student_ple_prefix(student, None)
+
+
+def plan_qwen4_tbptt_chunks(
+    ids: torch.Tensor,
+    *,
+    chunk_len: int = 4096,
+    prefix_no_grad_len: int = 0,
+    ple_context_len: int = 2,
+    eos_token_id: int = NGRAM_EOS,
+    indexer_compress_ratio: int = 4,
+) -> list[dict]:
+    """Plan QSA-aligned (``% 4 == 0``) TBPTT chunks with real PLE n-gram prefix history."""
+    full_ids = ids.reshape(1, -1) if ids.dim() == 1 else ids
+    chunks = tbptt_cache.plan_tbptt_chunks(
+        int(full_ids.shape[-1]),
+        chunk_len=int(chunk_len),
+        prefix_no_grad_len=int(prefix_no_grad_len),
+        indexer_compress_ratio=int(indexer_compress_ratio),
+    )
+    for ch in chunks:
+        ch["ple_prefix_ids"] = tbptt_cache.extract_ple_history(
+            full_ids,
+            chunk_start=int(ch["start"]),
+            context_len=int(ple_context_len),
+            eos_token_id=int(eos_token_id),
+        )
+    return chunks
 
 
 @torch.no_grad()
@@ -593,8 +672,12 @@ def train_student_qwen4(
     eval_steps: tuple[int, ...] = (),
     device: str = "cuda:0",
     valid_vocab: int | None = None,
+    lr_expert_svh: float = 1e-4,
+    expert_min_hits: int = 64,
+    expert_anchor_l2: float = 1e-2,
 ) -> tuple[list, dict, list[int]]:
     lm_head = exl3_modules["lm_head"]
+    train_segs = filter_nonzero_mask_segments(train_segs, int(cfg.seq_cap))
     has_rollouts = any(str(s.get("domain", "")).startswith("rollout_") for s in train_segs)
     if has_rollouts:
         weights = {
@@ -611,6 +694,37 @@ def train_student_qwen4(
         weights = {"prose": 0.25, "code": 0.25, "math": 0.15, "agentic": 0.20, "chat_multi": 0.15}
     sampler = BalancedSampler(train_segs, weights=weights, seed=seed)
     opt = make_optimizer(svh_params, norm_params, cfg)
+    dense_anchors = (
+        [p.detach().float().cpu().clone() for p in svh_params]
+        if float(cfg.dense_anchor_l2) > 0.0
+        else []
+    )
+    routed_banks: list[Qwen4RoutedExpertsEXL3] = [
+        m for m in student.modules() if isinstance(m, Qwen4RoutedExpertsEXL3) and not m.freeze
+    ]
+    expert_opts: list[tuple[Qwen4RoutedExpertsEXL3, moe_autograd.SparseMaskedExpertAdamW]] = []
+    for bank in routed_banks:
+        specs = []
+        if bank.svh_gate is not None and bank.svh_gate.requires_grad:
+            specs.append({"param": bank.svh_gate, "role": "gate", "activation": "swiglu"})
+        if bank.svh_up.requires_grad:
+            specs.append({"param": bank.svh_up, "role": "up", "activation": "swiglu"})
+        if bank.svh_down.requires_grad:
+            specs.append({"param": bank.svh_down, "role": "down", "activation": "swiglu"})
+        if specs:
+            expert_opts.append(
+                (
+                    bank,
+                    moe_autograd.SparseMaskedExpertAdamW(
+                        specs,
+                        lr=float(lr_expert_svh),
+                        betas=cfg.betas,
+                        anchor_l2=float(expert_anchor_l2),
+                        min_hits=int(expert_min_hits),
+                    ),
+                )
+            )
+    dense_trainable = list(svh_params) + list(norm_params)
     student.train()
     history = []
     mid_evals = {}
@@ -623,11 +737,17 @@ def train_student_qwen4(
     t0 = time.time()
     for step in range(int(steps)):
         opt.zero_grad(set_to_none=True)
+        for _bank, e_opt in expert_opts:
+            e_opt.zero_grad(set_to_none=True)
+        lr_scale = cosine_lr(step, steps, 1.0, cfg.warmup_frac)
         for g in opt.param_groups:
             base = cfg.lr_svh if g.get("name") == "svh" else cfg.lr_norm
-            g["lr"] = cosine_lr(step, steps, base, cfg.warmup_frac)
+            g["lr"] = base * lr_scale
         step_loss = step_kl = 0.0
         step_cnt = 0
+        step_hits: list[torch.Tensor] = [
+            torch.zeros(b.num_experts, dtype=torch.int64, device=device) for b, _ in expert_opts
+        ]
         for _ in range(int(cfg.grad_accum)):
             seg = sampler.next()
             ids, idx, logp, tail = seg["input_ids"], seg["idx"], seg["logp"], seg["tail"]
@@ -639,6 +759,8 @@ def train_student_qwen4(
                 gm[-1] = False
             ids = ids.to(device)
             hidden = hidden_from_ids_qwen4(student, ids, device=device)
+            for bi, (bank, _e_opt) in enumerate(expert_opts):
+                step_hits[bi].add_(bank.last_expert_hits.to(device=device))
             metrics = {}
             loss = chunked_lm_head_dynamic_kl(
                 hidden,
@@ -661,15 +783,26 @@ def train_student_qwen4(
             step_cnt += metrics["count"]
             del hidden, loss
         mean_step_loss = step_loss / cfg.grad_accum
+        if dense_anchors:
+            apply_dense_anchor_l2(svh_params, dense_anchors, float(cfg.dense_anchor_l2))
         if (
             valid_vocab is not None
             and lm_head.svh.grad is not None
             and 0 < int(valid_vocab) < lm_head.svh.numel()
         ):
             lm_head.svh.grad[int(valid_vocab) :] = 0.0
-        trainable = [p for p in student.parameters() if p.requires_grad]
-        gn_val, stepped = guarded_optimizer_step(opt, trainable, cfg.grad_clip, mean_step_loss)
-        if not stepped:
+        gn_val, stepped = guarded_optimizer_step(
+            opt, dense_trainable, cfg.grad_clip, mean_step_loss
+        )
+        active_experts_total = 0
+        if stepped and expert_opts:
+            for bi, (bank, e_opt) in enumerate(expert_opts):
+                er = e_opt.step(step_hits[bi], grad_clip=cfg.grad_clip, lr_scale=lr_scale)
+                active_experts_total += int(er.get("active_experts", 0))
+                bank.sync_svh_to_experts()
+        elif not stepped:
+            for _bank, e_opt in expert_opts:
+                e_opt.zero_grad(set_to_none=True)
             skipped_nonfinite_steps += 1
             log(
                 f"warning: step {step + 1} non-finite loss/grad "
@@ -682,6 +815,7 @@ def train_student_qwen4(
             "kl": step_kl / cfg.grad_accum,
             "count": step_cnt,
             "grad_norm": gn_val,
+            "active_routed_experts": active_experts_total,
             "skipped_nonfinite": not stepped,
             "skipped_nonfinite_steps": skipped_nonfinite_steps,
             "lr_svh": opt.param_groups[0]["lr"],
@@ -738,8 +872,8 @@ def stock_probe_to_file(
         cfg = Config.from_directory(str(exl3_dir))
         cfg.infer_params.ngram_stream_from_disk = False
         model = Model.from_config(cfg)
-        model.load(device)
         with torch.inference_mode():
+            model.load(device)
             out = model.forward(
                 ids.unsqueeze(0).to(device),
                 {
@@ -931,11 +1065,13 @@ def run_recovery_qwen4(args) -> dict:
     cfg = RecoverConfig(
         lr_svh=args.lr_svh,
         lr_norm=args.lr_norm,
+        dense_anchor_l2=float(getattr(args, "dense_anchor_l2", 0.0)),
         grad_accum=args.grad_accum,
         lm_head_chunk=args.lm_head_chunk,
-        student_topk=args.teacher_topk,
+        student_topk=int(getattr(args, "student_topk", None) or args.teacher_topk),
         teacher_topk=args.teacher_topk,
         seq_cap=args.seq_len,
+        chunk_len=int(getattr(args, "chunk_len", 4096)),
         warmup_frac=args.warmup_frac,
         grad_clip=args.grad_clip,
         alpha_fallback=tuple(args.alpha_fallback),
@@ -1064,6 +1200,9 @@ def run_recovery_qwen4(args) -> dict:
         eval_steps=eval_steps,
         device=device,
         valid_vocab=valid_vocab,
+        lr_expert_svh=float(getattr(args, "lr_expert_svh", 1e-4)),
+        expert_min_hits=int(getattr(args, "expert_min_hits", 64)),
+        expert_anchor_l2=float(getattr(args, "expert_anchor_l2", 1e-2)),
     )
     peak = round(torch.cuda.max_memory_allocated() / 1e9, 2) if torch.cuda.is_available() else 0.0
     log(f"training peak VRAM (allocated) {peak} GB")
@@ -1090,6 +1229,7 @@ def run_recovery_qwen4(args) -> dict:
 
         def apply_fn(params):
             apply_params(exl3_modules, norm_modules, params)
+            sync_all_routed_svh_from_experts(student)
 
         gate_kwargs = {
             "p99_9_tol": args.p99_9_tol,
@@ -1253,7 +1393,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--warmup-frac", type=float, default=float(rec_prior.get("warmup_frac", 0.08)))
     ap.add_argument("--grad-clip", type=float, default=float(rec_prior.get("grad_clip", 0.5)))
     ap.add_argument("--seq-len", type=int, default=int(rec_prior.get("seq_cap", 2048)))
-    ap.add_argument("--teacher-topk", type=int, default=int(rec_prior.get("student_topk", 64)))
+    ap.add_argument("--chunk-len", type=int, default=int(rec_prior.get("chunk_len", 4096)))
+    ap.add_argument("--dense-anchor-l2", type=float, default=1e-3)
+    ap.add_argument("--lr-expert-svh", type=float, default=1e-4)
+    ap.add_argument("--expert-min-hits", type=int, default=64)
+    ap.add_argument("--expert-anchor-l2", type=float, default=1e-2)
+    ap.add_argument("--teacher-topk", type=int, default=int(rec_prior.get("teacher_topk", 64)))
+    ap.add_argument("--student-topk", type=int, default=int(rec_prior.get("student_topk", 16)))
     ap.add_argument("--lm-head-chunk", type=int, default=int(rec_prior.get("lm_head_chunk", 256)))
     ap.add_argument("--mid-steps", default="48")
     ap.add_argument("--mid-eval-steps", default="48")
