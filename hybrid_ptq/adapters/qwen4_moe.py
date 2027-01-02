@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .base import FamilyAdapter, ModelSpec, TensorInfo, register_adapter
+from .base import FamilyAdapter, ModelSpec, SuperTensorGroup, TensorInfo, register_adapter
 
 _LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
 _QWEN4_ARCH_RE = re.compile(r"\bQwen4(?:Moe|Exp|For)")
@@ -92,6 +92,7 @@ def _next_prime(start: int) -> int:
 class Qwen4MoeAdapter(FamilyAdapter):
     family = "qwen4_moe"
     prior_filename = "qwen4_moe.json"
+    default_uniform_per_layer_roles = ("moe_expert",)
 
     def normalize_key(self, key: str) -> str:
         if (
@@ -263,6 +264,12 @@ class Qwen4MoeAdapter(FamilyAdapter):
             "shared_expert_bits": [4.0, 6.0],
             "ple_proj_bits": [4.0, 6.0],
         }
+
+    def super_tensor_groups(
+        self, spec: ModelSpec, prior: dict | None = None
+    ) -> list[SuperTensorGroup]:
+        """Group routed MoE experts per layer (K_gu, K_down), couple shared gate/up, tie K/V & PLE."""
+        return super().super_tensor_groups(spec, prior)
 
     def expand_stacked_weight(
         self, base: str, shape: tuple[int, ...]

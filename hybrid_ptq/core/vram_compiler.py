@@ -9,7 +9,7 @@ Inputs
 Hard invariants enforced here
 -----------------------------
 * ``lm_head`` is a layer inside the global DP with a strict ``>= head_bits`` floor (default 6).
-* Allowed EXL3 mul1 bitrates: {2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0}.
+* Allowed EXL3 mul1 bitrates: {1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0} (1.5 bpw MoE priors).
 * ``token_embd`` is host-RAM BF16 (16 bits) and excluded from the resident VRAM budget.
 * MTP locked at ``mtp_bits`` floor (default 5). Vision excluded from text resident accounting.
 * Edge layers keep >= edge_min_bits; middle layers absorb fractional bit savings.
@@ -35,20 +35,92 @@ from pathlib import Path
 
 import numpy as np
 
-ALLOWED_BITRATES = (2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
+ALLOWED_BITRATES = (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0)
+EXL3_INT8_PREFILL_MAX_K = 5
+# Empirical EXL3 mul1 trellis MSE distortion curve anchored at 2.5 bpw = 1.0:
+# sharper error blowup at 1.5-2.0 bpw and flatter asymptotic tail at 6.0-8.0 bpw vs 4^(-dK).
+DEFAULT_TRELLIS_MSE_RATIO: dict[float, float] = {
+    1.5: 6.20,
+    2.0: 2.35,
+    2.5: 1.00,
+    3.0: 0.48,
+    3.5: 0.245,
+    4.0: 0.130,
+    5.0: 0.038,
+    6.0: 0.0125,
+    8.0: 0.0018,
+}
 PROXY_LINE_RE = re.compile(
     r"Quantized:\s+(?P<key>\S+)\s+bpw:\s+(?P<bpw>[0-9.]+)\s+proxy_err:\s+(?P<err>[0-9.eE+-]+)"
 )
 
 
-@dataclass
+def padded_exl3_data_bytes(shape: tuple[int, ...], bits: float) -> int:
+    """Exact EXL3 trellis data bytes with 16x16 tile padding for 2-D linear shapes."""
+    bf = float(bits)
+    if not math.isfinite(bf) or bf <= 0.0:
+        raise ValueError(f"bits must be finite and > 0, got {bits!r}")
+    if len(shape) != 2:
+        params = 1
+        for d in shape:
+            di = int(d)
+            if di < 0:
+                raise ValueError(f"shape dimensions must be non-negative, got {shape!r}")
+            params *= di
+        return int(round(params * bf / 8.0))
+    d0, d1 = int(shape[0]), int(shape[1])
+    if d0 < 0 or d1 < 0:
+        raise ValueError(f"shape dimensions must be non-negative, got {shape!r}")
+    p0 = ((d0 + 15) // 16) * 16
+    p1 = ((d1 + 15) // 16) * 16
+    return int(round(p0 * p1 * bf / 8.0))
+
+
+def trellis_mse_ratio(bits: float, prior: dict | None = None) -> float:
+    """Empirical EXL3 mul1 trellis MSE ratio relative to 2.5 bpw (log-linear interpolation)."""
+    bf = float(bits)
+    if not math.isfinite(bf) or bf <= 0.0:
+        raise ValueError(f"bits must be finite and > 0, got {bits!r}")
+    table = DEFAULT_TRELLIS_MSE_RATIO
+    if isinstance(prior, dict):
+        ppe = prior.get("proxy_error_prior")
+        if isinstance(ppe, dict) and ppe.get("trellis_mse_ratio") is not None:
+            raw = ppe["trellis_mse_ratio"]
+            if not isinstance(raw, dict) or not raw:
+                raise ValueError("proxy_error_prior.trellis_mse_ratio must be a non-empty dict")
+            table = {}
+            for rk, rv in raw.items():
+                kf = _check_finite_pos(rk, "proxy_error_prior.trellis_mse_ratio key")
+                vf = _check_finite_pos(rv, f"proxy_error_prior.trellis_mse_ratio[{rk!r}]")
+                table[kf] = vf
+    ks = sorted(table)
+    for k in ks:
+        if abs(bf - k) <= 1e-9:
+            return float(table[k])
+    if len(ks) == 1:
+        return float(table[ks[0]])
+    if bf < ks[0]:
+        k0, k1 = ks[0], ks[1]
+    elif bf > ks[-1]:
+        k0, k1 = ks[-2], ks[-1]
+    else:
+        k0, k1 = ks[0], ks[1]
+        for i in range(len(ks) - 1):
+            if ks[i] <= bf <= ks[i + 1]:
+                k0, k1 = ks[i], ks[i + 1]
+                break
+    t = (bf - k0) / (k1 - k0)
+    return float(math.exp((1.0 - t) * math.log(table[k0]) + t * math.log(table[k1])))
+
+
+@dataclass(slots=True)
 class TensorOption:
     bits: float
     data_bytes: int
     cost: float
 
 
-@dataclass
+@dataclass(slots=True)
 class TensorSpec:
     name: str
     params: int
@@ -58,8 +130,12 @@ class TensorSpec:
     options: list[TensorOption]
     is_head: bool = False
     fixed_bits: float | None = None
+    shape: tuple[int, ...] | None = None
+    group_id: str | None = None
 
     def data_bytes(self, bits: float) -> int:
+        if self.shape is not None and len(self.shape) == 2:
+            return padded_exl3_data_bytes(self.shape, bits)
         return int(round(self.params * float(bits) / 8.0))
 
 
@@ -82,7 +158,7 @@ class AllocResult:
     budget_resident_bytes: int
 
 
-def parse_proxy_log(path: str | Path, adapter=None) -> dict[str, dict]:
+def parse_proxy_log(path: str | Path, adapter=None, include_head: bool = False) -> dict[str, dict]:
     """Parse EXL3 conversion log proxy errors: {normalized_key: {k, err}}."""
     out: dict[str, dict] = {}
     for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -92,13 +168,20 @@ def parse_proxy_log(path: str | Path, adapter=None) -> dict[str, dict]:
         key = m.group("key")
         if adapter is not None:
             key = adapter.normalize_key(key)
-        if not key.startswith("model.language_model.layers."):
+        is_head = (
+            adapter.is_head_key(key)
+            if adapter is not None
+            else (key == "lm_head" or key.startswith("lm_head."))
+        )
+        if not key.startswith("model.language_model.layers.") and not (include_head and is_head):
             continue
         out[key] = {"k": float(m.group("bpw")), "err": float(m.group("err"))}
     return out
 
 
-def load_proxy_errors(path: str | Path, adapter=None) -> dict[str, dict]:
+def load_proxy_errors(
+    path: str | Path, adapter=None, include_head: bool = False
+) -> dict[str, dict]:
     p = Path(path)
     if p.suffix == ".json":
         d = json.loads(p.read_text(encoding="utf-8"))
@@ -107,12 +190,69 @@ def load_proxy_errors(path: str | Path, adapter=None) -> dict[str, dict]:
         out = {}
         for k, v in d.items():
             nk = adapter.normalize_key(k) if adapter is not None else k
+            is_head = (
+                adapter.is_head_key(nk)
+                if adapter is not None
+                else (nk == "lm_head" or nk.startswith("lm_head."))
+            )
+            if is_head and not include_head:
+                continue
             if isinstance(v, dict):
                 out[nk] = {"k": float(v.get("k", v.get("bpw", 2.5))), "err": float(v["err"])}
             else:
                 out[nk] = {"k": 2.5, "err": float(v)}
         return out
-    return parse_proxy_log(p, adapter=adapter)
+    return parse_proxy_log(p, adapter=adapter, include_head=include_head)
+
+
+def load_sensitivity_file(path: str | Path, adapter=None) -> dict[str, float | dict[float, float]]:
+    """Load optional sc_measure.py suffix-KLD sensitivities: {key: S_t} or {key: {k: kld}}."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"sensitivity file must contain a JSON object, got {type(raw).__name__}")
+    data = raw.get("sensitivities", raw.get("sensitivity", raw))
+    if not isinstance(data, dict):
+        raise ValueError("sensitivity mapping must be a JSON object")
+    out: dict[str, float | dict[float, float]] = {}
+    for k, v in data.items():
+        nk = adapter.normalize_key(k) if adapter is not None else str(k)
+        if isinstance(v, dict):
+            curve: dict[float, float] = {}
+            for bk, kv in v.items():
+                bf = _check_finite_pos(bk, f"sensitivity[{nk!r}] bitrate")
+                kf = _check_finite_nonneg(kv, f"sensitivity[{nk!r}][{bk!r}]")
+                curve[bf] = kf
+            if not curve:
+                raise ValueError(f"sensitivity curve for {nk!r} must be non-empty")
+            out[nk] = curve
+        else:
+            out[nk] = _check_finite_nonneg(v, f"sensitivity[{nk!r}]")
+    return out
+
+
+def _eval_sensitivity_curve(curve: dict[float, float], bits: float) -> float:
+    bf = float(bits)
+    ks = sorted(curve)
+    for k in ks:
+        if abs(bf - k) <= 1e-9:
+            return float(curve[k])
+    if len(ks) == 1:
+        return float(curve[ks[0]])
+    if bf < ks[0]:
+        k0, k1 = ks[0], ks[1]
+    elif bf > ks[-1]:
+        k0, k1 = ks[-2], ks[-1]
+    else:
+        k0, k1 = ks[0], ks[1]
+        for i in range(len(ks) - 1):
+            if ks[i] <= bf <= ks[i + 1]:
+                k0, k1 = ks[i], ks[i + 1]
+                break
+    t = (bf - k0) / (k1 - k0)
+    v0, v1 = float(curve[k0]), float(curve[k1])
+    if v0 > 0.0 and v1 > 0.0:
+        return float(math.exp((1.0 - t) * math.log(v0) + t * math.log(v1)))
+    return float(max(0.0, (1.0 - t) * v0 + t * v1))
 
 
 def kappa_at_layer(layer: int, knots: list[tuple[int, float]] | None = None) -> float:
@@ -197,6 +337,31 @@ def validate_prior(prior: dict) -> dict:
         for fk in ("embed_bits", "mtp_bits", "vision_bits", "edge_min_bits"):
             if fk in floors and floors[fk] is not None:
                 _check_finite_pos(floors[fk], f"floors.{fk}")
+        el = floors.get("early_layer_min_bits")
+        if el is not None:
+            if not isinstance(el, dict):
+                raise ValueError("prior.floors.early_layer_min_bits must be a dict")
+            if "max_layer" not in el or "min_bits" not in el:
+                raise ValueError(
+                    "prior.floors.early_layer_min_bits requires 'max_layer' and 'min_bits'"
+                )
+            ml = el["max_layer"]
+            if isinstance(ml, bool) or not isinstance(ml, int) or ml < 0:
+                raise ValueError(
+                    f"prior.floors.early_layer_min_bits.max_layer must be int >= 0, got {ml!r}"
+                )
+            _check_finite_pos(el["min_bits"], "floors.early_layer_min_bits.min_bits")
+            el_roles = el.get("roles")
+            if el_roles is not None:
+                if not isinstance(el_roles, list) or not el_roles:
+                    raise ValueError(
+                        "prior.floors.early_layer_min_bits.roles must be a non-empty list"
+                    )
+                for rk in el_roles:
+                    if rk not in valid_roles:
+                        raise ValueError(
+                            f"unknown role {rk!r} in prior.floors.early_layer_min_bits.roles"
+                        )
         for rmap_key in ("role_min_bits", "role_max_bits"):
             rmap = floors.get(rmap_key)
             if rmap is not None:
@@ -224,6 +389,19 @@ def validate_prior(prior: dict) -> dict:
                             f"prior.floors.role_allowed_bits.{rk} contains unsupported bitrate {b!r}"
                         )
 
+    # SuperTensor grouping flags
+    upl = prior.get("uniform_per_layer_roles")
+    if upl is not None:
+        if not isinstance(upl, list):
+            raise ValueError("prior.uniform_per_layer_roles must be a list")
+        for rk in upl:
+            if rk not in valid_roles:
+                raise ValueError(f"unknown role {rk!r} in prior.uniform_per_layer_roles")
+    if "tie_dense_mlp_gate_up" in prior and not isinstance(prior["tie_dense_mlp_gate_up"], bool):
+        raise ValueError("prior.tie_dense_mlp_gate_up must be a boolean")
+    if "sensitivity_alpha" in prior and prior["sensitivity_alpha"] is not None:
+        _check_finite_nonneg(prior["sensitivity_alpha"], "sensitivity_alpha")
+
     # Role weights
     rw = prior.get("role_weights")
     if rw is not None:
@@ -243,6 +421,23 @@ def validate_prior(prior: dict) -> dict:
             _check_finite_pos(ppe["decay_gamma"], "proxy_error_prior.decay_gamma")
         if "ref_bits" in ppe:
             _check_finite_pos(ppe["ref_bits"], "proxy_error_prior.ref_bits")
+        tmr = ppe.get("trellis_mse_ratio")
+        if tmr is not None:
+            if not isinstance(tmr, dict) or not tmr:
+                raise ValueError(
+                    "prior.proxy_error_prior.trellis_mse_ratio must be a non-empty dict"
+                )
+            parsed_tmr: list[tuple[float, float]] = []
+            for rk, rv in tmr.items():
+                kf = _check_finite_pos(rk, "proxy_error_prior.trellis_mse_ratio key")
+                vf = _check_finite_pos(rv, f"proxy_error_prior.trellis_mse_ratio[{rk!r}]")
+                parsed_tmr.append((kf, vf))
+            parsed_tmr.sort(key=lambda pair: pair[0])
+            for (_k0, v0), (_k1, v1) in zip(parsed_tmr, parsed_tmr[1:], strict=False):
+                if v1 > v0 + 1e-12:
+                    raise ValueError(
+                        "prior.proxy_error_prior.trellis_mse_ratio must be non-increasing with bitrate"
+                    )
         bpr = ppe.get("base_per_role")
         if bpr is not None:
             if not isinstance(bpr, dict):
@@ -361,9 +556,44 @@ def _couple_moe_expert_gate_up(
     return units
 
 
+def _combine_group_unit(
+    members: list[TensorSpec], label: str
+) -> tuple[tuple[TensorSpec, ...], list[TensorOption]]:
+    if len(members) == 1:
+        return (members[0],), list(members[0].options)
+    opt_maps = [{float(o.bits): o for o in t.options} for t in members]
+    common = set(opt_maps[0].keys())
+    for om in opt_maps[1:]:
+        common &= set(om.keys())
+    if not common:
+        raise ValueError(f"super-tensor group {label!r} has no shared bitrate options")
+    combined_opts = [
+        TensorOption(
+            bits=float(k),
+            data_bytes=sum(int(om[k].data_bytes) for om in opt_maps),
+            cost=sum(float(om[k].cost) for om in opt_maps),
+        )
+        for k in sorted(common)
+    ]
+    return tuple(members), combined_opts
+
+
 def _group_tensors(layer: LayerSpec):
-    """Group tensor units with identical option profiles (e.g. 256 identical routed experts)."""
-    units = _couple_moe_expert_gate_up(layer.tensors)
+    """Group atomic SuperTensorGroups first, then merge identical option signatures."""
+    grouped_members: dict[str, list[TensorSpec]] = {}
+    ungrouped: list[TensorSpec] = []
+    for t in layer.tensors:
+        if t.group_id is not None:
+            grouped_members.setdefault(t.group_id, []).append(t)
+        else:
+            ungrouped.append(t)
+
+    units: list[tuple[tuple[TensorSpec, ...], list[TensorOption]]] = []
+    for gid, members in grouped_members.items():
+        units.append(_combine_group_unit(members, gid))
+    if ungrouped:
+        units.extend(_couple_moe_expert_gate_up(ungrouped))
+
     groups = []
     seen: dict[tuple, int] = {}
     for unit_tensors, opts in units:
@@ -588,6 +818,45 @@ def _layer_frontier(layer: LayerSpec, bucket: int):
     return fr, groups
 
 
+def _layer_frontier_with_bytes(layer: LayerSpec, bucket: int):
+    """Build layer frontier plus parallel exact_bytes list aligned with frontier entries."""
+    fr, groups = _layer_frontier(layer, bucket)
+    # Recompute exact_bytes per surviving frontier entry using compact representation.
+    # For small exact layers (len(groups) <= 32), each group option has exact data_bytes.
+    # For wide _layer_frontier_fast layers, compute via convex segments.
+    opt_bytes_by_group = [
+        {float(o.bits): int(o.data_bytes) for o in opts} for _tensors, opts in groups
+    ]
+    exact_bytes: list[int] = []
+    for _fb, _xl, compact in fr:
+        if isinstance(compact, tuple) and compact and compact[0] == "__convex__":
+            _tag, init_bits, segments, target_si = compact
+            bits_vec = list(init_bits)
+            for si in range(int(target_si) + 1):
+                _slope, gi, _db, _dc, next_bits = segments[si]
+                bits_vec[gi] = next_bits
+            eb_sum = 0
+            for (tensors, _opts), b, ob_map in zip(
+                groups, bits_vec, opt_bytes_by_group, strict=False
+            ):
+                eb_sum += len(tensors) * ob_map[float(b)]
+            exact_bytes.append(eb_sum)
+        else:
+            eb_sum = 0
+            for gch, ob_map in zip(compact, opt_bytes_by_group, strict=False):
+                for bits, count in gch:
+                    eb_sum += int(count) * ob_map[float(bits)]
+            exact_bytes.append(eb_sum)
+    return fr, groups, exact_bytes
+
+
+def _option_bytes(t: TensorSpec, bits: float) -> int:
+    for o in t.options:
+        if abs(float(o.bits) - float(bits)) <= 1e-9:
+            return int(o.data_bytes)
+    return t.data_bytes(bits)
+
+
 def _allocate_dp(
     layers: list[LayerSpec],
     data_budget_bytes: int,
@@ -601,13 +870,16 @@ def _allocate_dp(
     nb = int(data_budget_bytes // bucket) + len(layers) + 6
     frontiers = []
     layer_groups = []
+    frontier_exact_bytes = []
     for layer in layers:
-        fr, groups = _layer_frontier(layer, bucket)
+        fr, groups, fr_eb = _layer_frontier_with_bytes(layer, bucket)
         if not fr:
             raise ValueError(f"layer {layer.index}: no feasible options")
         frontiers.append(fr)
         layer_groups.append(groups)
+        frontier_exact_bytes.append(fr_eb)
 
+    all_zero_kappa = all(abs(float(layer.kappa)) <= 1e-18 for layer in layers)
     dp = np.full(nb, np.inf, dtype=np.float64)
     dp[0] = 0.0
     back: list[np.ndarray] = []
@@ -615,17 +887,28 @@ def _allocate_dp(
         kap = float(layer.kappa)
         new_dp = np.full(nb, np.inf, dtype=np.float64)
         new_back = np.full(nb, -1, dtype=np.int32)
-        for fi, (fb, xl, _ch) in enumerate(fr):
-            if fb >= nb:
-                continue
-            prev = dp[: nb - fb]
-            valid = np.isfinite(prev)
-            cand = prev * (1.0 + kap * xl) + xl
-            tgt = new_dp[fb:]
-            better = valid & (cand < tgt)
-            if better.any():
-                tgt[better] = cand[better]
-                new_back[fb:][better] = fi
+        if all_zero_kappa:
+            for fi, (fb, xl, _ch) in enumerate(fr):
+                if fb >= nb:
+                    continue
+                cand = dp[: nb - fb] + xl
+                tgt = new_dp[fb:]
+                better = cand < tgt
+                if better.any():
+                    tgt[better] = cand[better]
+                    new_back[fb:][better] = fi
+        else:
+            for fi, (fb, xl, _ch) in enumerate(fr):
+                if fb >= nb:
+                    continue
+                prev = dp[: nb - fb]
+                valid = np.isfinite(prev)
+                cand = prev * (1.0 + kap * xl) + xl
+                tgt = new_dp[fb:]
+                better = valid & (cand < tgt)
+                if better.any():
+                    tgt[better] = cand[better]
+                    new_back[fb:][better] = fi
         dp = new_dp
         back.append(new_back)
 
@@ -633,21 +916,26 @@ def _allocate_dp(
     for cand in order:
         if not np.isfinite(dp[cand]):
             break
-        choices: dict[str, float] = {}
         b = int(cand)
+        exact_sum = 0
+        fi_path = [0] * len(layers)
         ok = True
         for li in range(len(layers) - 1, -1, -1):
             fi = int(back[li][b])
             if fi < 0:
                 ok = False
                 break
-            fb, _xl, compact = frontiers[li][fi]
-            choices.update(_expand_layer_choices(layer_groups[li], compact))
-            b -= fb
-        if not ok or b != 0:
+            fi_path[li] = fi
+            exact_sum += frontier_exact_bytes[li][fi]
+            b -= frontiers[li][fi][0]
+        if not ok or b != 0 or exact_sum > data_budget_bytes:
             continue
+        choices: dict[str, float] = {}
+        for li, fi in enumerate(fi_path):
+            compact = frontiers[li][fi][2]
+            choices.update(_expand_layer_choices(layer_groups[li], compact))
         data_bytes = sum(
-            int(round(t.params * choices[t.name] / 8.0)) for layer in layers for t in layer.tensors
+            _option_bytes(t, choices[t.name]) for layer in layers for t in layer.tensors
         )
         if data_bytes <= data_budget_bytes:
             kld, _per = _predicted_kld(layers, choices)
@@ -669,8 +957,31 @@ def _predicted_kld(
                 raise KeyError(f"{t.name}: K={k} not in options")
             x += cost
         per_layer[layer.index] = x
-        p = p * (1.0 + float(layer.kappa) * x) + x
+        kap = float(layer.kappa)
+        p = (p + x) if abs(kap) <= 1e-18 else (p * (1.0 + kap * x) + x)
     return float(p), per_layer
+
+
+def _parse_head_bits(head_bits: float | str | None) -> float | str | None:
+    if head_bits is None:
+        return None
+    if isinstance(head_bits, str):
+        s = head_bits.strip().lower()
+        if s == "auto":
+            return "auto"
+        try:
+            val = float(s)
+        except ValueError as exc:
+            raise ValueError(
+                f"head_bits must be 'auto' or a float bitrate, got {head_bits!r}"
+            ) from exc
+        if not math.isfinite(val):
+            raise ValueError(f"head_bits must be finite, got {head_bits!r}")
+        return val
+    val = float(head_bits)
+    if not math.isfinite(val):
+        raise ValueError(f"head_bits must be finite, got {head_bits!r}")
+    return val
 
 
 def _resolve_allowed(
@@ -678,13 +989,26 @@ def _resolve_allowed(
     layer: int | None,
     is_edge: bool,
     is_head: bool,
-    head_target: float | None = None,
+    head_target: float | str | None = None,
     trunk_allowed: list[float] | None = None,
     role: str | None = None,
     allow_below_floor: bool = False,
 ) -> list[float]:
+    floors = prior.get("floors", {})
     if is_head:
-        head_floor = float(prior.get("floors", {}).get("head_bits", 6.0))
+        head_floor = float(floors.get("head_bits", 6.0))
+        if isinstance(head_target, str) and head_target == "auto":
+            if allow_below_floor:
+                cand = [4.0, 5.0, 6.0, 8.0]
+            else:
+                raw_head = (
+                    floors.get("allowed_bits_head") or prior.get("allowed_bits_head") or [6.0, 8.0]
+                )
+                cand = [float(b) for b in raw_head if float(b) >= head_floor - 1e-9]
+            allowed_h = sorted({b for b in cand if b in ALLOWED_BITRATES})
+            if not allowed_h:
+                raise ValueError("empty allowed bitrate set for lm_head auto DP")
+            return allowed_h
         target = head_floor if head_target is None else float(head_target)
         if not allow_below_floor and target < head_floor - 1e-9:
             raise ValueError(f"head target {target} below floor {head_floor}")
@@ -701,9 +1025,15 @@ def _resolve_allowed(
     else:
         allowed = [float(b) for b in prior.get("allowed_bits_mid", all_bits)]
     if is_edge:
-        edge_min = float(prior.get("floors", {}).get("edge_min_bits", 3.0))
+        edge_min = float(floors.get("edge_min_bits", 3.0))
         allowed = [b for b in allowed if b >= edge_min - 1e-9]
-    floors = prior.get("floors", {})
+    early = floors.get("early_layer_min_bits")
+    if isinstance(early, dict) and layer is not None:
+        el_max = int(early["max_layer"])
+        el_min = float(early["min_bits"])
+        el_roles = set(early.get("roles") or ())
+        if int(layer) <= el_max and (not el_roles or role in el_roles):
+            allowed = [b for b in allowed if b >= el_min - 1e-9]
     role_min = floors.get("role_min_bits") or {}
     role_max = floors.get("role_max_bits") or {}
     role_allowed = floors.get("role_allowed_bits") or {}
@@ -720,23 +1050,39 @@ def _resolve_allowed(
     return sorted(set(allowed))
 
 
+def _resolve_adapter_for_spec(spec, adapter):
+    if adapter is not None:
+        return adapter
+    from ..adapters.base import FamilyAdapter, get_adapter
+
+    try:
+        return get_adapter(name=spec.family)
+    except KeyError:
+        return FamilyAdapter()
+
+
 def build_layers(
     spec,
     prior: dict,
     proxy_errors: dict[str, dict] | None = None,
     adapter=None,
     allowed_bits_trunk: list[float] | None = None,
-    head_bits: float | None = None,
+    head_bits: float | str | None = None,
     allow_below_floor: bool = False,
+    sensitivity: dict[str, float | dict[float, float]] | None = None,
 ) -> list[LayerSpec]:
     """Build layered DP specs from adapter ModelSpec + prior (+ optional measured proxy errors)."""
     floors = prior.get("floors", {})
     head_floor = float(floors.get("head_bits", 6.0))
-    head_target = head_floor if head_bits is None else float(head_bits)
+    parsed_head = _parse_head_bits(head_bits)
+    head_target: float | str = head_floor if parsed_head is None else parsed_head
     edge_layers = int(prior.get("edge_layers", 5))
     ppe = prior.get("proxy_error_prior", {})
     ref_bits = float(ppe.get("ref_bits", 2.5))
     gamma = float(ppe.get("decay_gamma", 2.0))
+    use_ratio_table = isinstance(ppe.get("trellis_mse_ratio"), dict) and bool(
+        ppe.get("trellis_mse_ratio")
+    )
     base_per_role = ppe.get("base_per_role", {})
     role_weights = prior.get("role_weights", {})
     q = float(prior.get("q", 1.00045))
@@ -744,10 +1090,17 @@ def build_layers(
     eb = 4.0
     family_calibration = bool(prior.get("family_calibration", False))
     params_weight_power = float(prior.get("params_weight_power", 0.0))
+    sens_alpha = float(prior.get("sensitivity_alpha", 1.0))
+    analytic_overhead = str(prior.get("byte_model", {}).get("overhead_mode", "flat")) == (
+        "analytic_suh_svh"
+    )
+    resolved_adapter = _resolve_adapter_for_spec(spec, adapter)
+    super_groups = resolved_adapter.super_tensor_groups(spec, prior)
+    member_to_gid: dict[str, str] = {}
+    for g in super_groups:
+        for m in g.members:
+            member_to_gid[m] = g.group_id
 
-    # Family calibration (Phase 3 P1b-validated): normalise each tensor-type's median measured
-    # proxy error to the global median so allocation does not starve families whose proxy errors
-    # are systematically small, then anchor the trellis MSE decay at each tensor's measured bitrate.
     family_scale: dict[str, float] = {}
     if family_calibration and proxy_errors:
         fam_vals: dict[str, list[float]] = {}
@@ -755,7 +1108,7 @@ def build_layers(
         for t in spec.trunk():
             if t.name not in proxy_errors:
                 continue
-            fam = adapter.tensor_family(t.name) if adapter is not None else t.role
+            fam = resolved_adapter.tensor_family(t.name)
             err = float(proxy_errors[t.name]["err"])
             fam_vals.setdefault(fam, []).append(err)
             all_vals.append(err)
@@ -767,6 +1120,34 @@ def build_layers(
                 med = vals[len(vals) // 2]
                 family_scale[fam] = float(global_med / med) if med > 1e-30 else 1.0
 
+    # Pre-cache ratio table, allowed sets, and padded byte calculations for fast MoE builds.
+    ratio_cache: dict[float, float] = {}
+
+    def _cached_ratio(b: float) -> float:
+        bf = float(b)
+        v = ratio_cache.get(bf)
+        if v is None:
+            v = trellis_mse_ratio(bf, prior)
+            ratio_cache[bf] = v
+        return v
+
+    ref_ratio = _cached_ratio(ref_bits) if use_ratio_table else 1.0
+    allowed_cache: dict[tuple, list[float]] = {}
+    early_cfg = floors.get("early_layer_min_bits")
+    el_max = int(early_cfg["max_layer"]) if isinstance(early_cfg, dict) else -1
+    bytes_cache: dict[tuple, int] = {}
+
+    def _cached_bytes(t_shape: tuple[int, ...] | None, params: int, k: float) -> int:
+        key = (t_shape, params, float(k))
+        v = bytes_cache.get(key)
+        if v is None:
+            if t_shape is not None and len(t_shape) == 2:
+                v = padded_exl3_data_bytes(t_shape, k)
+            else:
+                v = int(round(params * float(k) / 8.0))
+            bytes_cache[key] = v
+        return v
+
     def effective_base_err(t) -> float:
         u = t.depth_u if hasattr(t, "depth_u") else 0.0
         depth_m = _depth_mult(u, prior)
@@ -776,11 +1157,13 @@ def build_layers(
             depth_m *= (float(t.params) / 1e6) ** params_weight_power
         if proxy_errors and t.name in proxy_errors:
             rec = proxy_errors[t.name]
-            base = float(rec["err"]) * (
-                2.0 ** (-gamma * (ref_bits - float(rec.get("k", ref_bits))))
-            )
+            k_meas = float(rec.get("k", ref_bits))
+            if use_ratio_table:
+                base = float(rec["err"]) * (ref_ratio / _cached_ratio(k_meas))
+            else:
+                base = float(rec["err"]) * (2.0 ** (-gamma * (ref_bits - k_meas)))
             if family_calibration:
-                fam = adapter.tensor_family(t.name) if adapter is not None else t.role
+                fam = resolved_adapter.tensor_family(t.name)
                 if fam in family_scale:
                     # family calibration normalises measured per-tensor-type proxy errors;
                     # role_weights act as a residual prior multiplier on top (1.0 = pure calibration)
@@ -788,6 +1171,18 @@ def build_layers(
         else:
             base = float(base_per_role.get(t.role, 0.01))
         return base * role_scale * depth_m
+
+    def option_error(name: str, bits: float, base: float) -> float:
+        if use_ratio_table:
+            err = float(base) * (_cached_ratio(bits) / ref_ratio)
+        else:
+            err = _tensor_error_at(bits, base, ref_bits, gamma)
+        if sensitivity is not None and name in sensitivity:
+            s_val = sensitivity[name]
+            if isinstance(s_val, dict):
+                return _eval_sensitivity_curve(s_val, bits)
+            return float(s_val) * (max(err, 0.0) ** sens_alpha)
+        return err
 
     layers: list[LayerSpec] = []
     trunk = spec.trunk()
@@ -799,28 +1194,32 @@ def build_layers(
         tensors_info = by_layer.get(li, [])
         u = float(li) / max(int(spec.n_layers) - 1, 1)
         is_edge = li < edge_layers or li >= int(spec.n_layers) - edge_layers
+        in_early = li <= el_max
         tspecs = []
         for t in tensors_info:
             ti = _TensorLike(name=t.name, params=t.params, role=t.role, layer=li, depth_u=u)
             base = effective_base_err(ti)
-            allowed_t = _resolve_allowed(
-                prior,
-                li,
-                is_edge,
-                False,
-                trunk_allowed=allowed_bits_trunk,
-                role=t.role,
-            )
-            opts = []
-            for k in allowed_t:
-                err = _tensor_error_at(k, base, ref_bits, gamma)
-                opts.append(
-                    TensorOption(
-                        bits=float(k),
-                        data_bytes=int(round(t.params * float(k) / 8.0)),
-                        cost=_tensor_cost(err, eb, q),
-                    )
+            ak = (is_edge, in_early, t.role)
+            allowed_t = allowed_cache.get(ak)
+            if allowed_t is None:
+                allowed_t = _resolve_allowed(
+                    prior,
+                    li,
+                    is_edge,
+                    False,
+                    trunk_allowed=allowed_bits_trunk,
+                    role=t.role,
                 )
+                allowed_cache[ak] = allowed_t
+            t_shape = tuple(int(x) for x in t.shape) if analytic_overhead else None
+            opts = [
+                TensorOption(
+                    bits=float(k),
+                    data_bytes=_cached_bytes(t_shape, int(t.params), float(k)),
+                    cost=_tensor_cost(option_error(t.name, k, base), eb, q),
+                )
+                for k in allowed_t
+            ]
             tspecs.append(
                 TensorSpec(
                     name=t.name,
@@ -829,6 +1228,8 @@ def build_layers(
                     layer=li,
                     depth_u=u,
                     options=opts,
+                    shape=t_shape,
+                    group_id=member_to_gid.get(t.name),
                 )
             )
         if tspecs:
@@ -859,13 +1260,275 @@ def build_layers(
             name=head.name, params=head.params, role="vocab_out", layer=None, depth_u=1.0
         )
         base = effective_base_err(ti)
+        h_shape = tuple(int(x) for x in head.shape) if analytic_overhead else None
+        opts = [
+            TensorOption(
+                bits=float(k),
+                data_bytes=_cached_bytes(h_shape, int(head.params), float(k)),
+                cost=_tensor_cost(option_error(head.name, k, base), eb, q),
+            )
+            for k in allowed
+        ]
+        layers.append(
+            LayerSpec(
+                index=li,
+                u=1.0,
+                kappa=kappa_at_layer(li, kappa_knots),
+                tensors=[
+                    TensorSpec(
+                        name=head.name,
+                        params=int(head.params),
+                        role="vocab_out",
+                        layer=None,
+                        depth_u=1.0,
+                        options=opts,
+                        is_head=True,
+                        shape=h_shape,
+                    )
+                ],
+            )
+        )
+    return layers
+
+
+def _build_grouped_dp_layers(
+    spec,
+    prior: dict,
+    super_groups,
+    proxy_errors: dict[str, dict] | None,
+    resolved_adapter,
+    allowed_bits_trunk: list[float] | None,
+    head_target: float | str,
+    allow_below_floor: bool,
+    sensitivity: dict[str, float | dict[float, float]] | None,
+) -> tuple[
+    list[LayerSpec], dict[str, tuple[str, ...]], dict[str, tuple[int, tuple[int, ...] | None]]
+]:
+    """Vectorized SuperTensorGroup DP layer builder (keeps 30K+ MoE models under ~0.15 s)."""
+    floors = prior.get("floors", {})
+    head_floor = float(floors.get("head_bits", 6.0))
+    edge_layers = int(prior.get("edge_layers", 5))
+    ppe = prior.get("proxy_error_prior", {})
+    ref_bits = float(ppe.get("ref_bits", 2.5))
+    gamma = float(ppe.get("decay_gamma", 2.0))
+    use_ratio_table = isinstance(ppe.get("trellis_mse_ratio"), dict) and bool(
+        ppe.get("trellis_mse_ratio")
+    )
+    ratio_cache: dict[float, float] = {}
+
+    def _cached_ratio(b: float) -> float:
+        bf = float(b)
+        v = ratio_cache.get(bf)
+        if v is None:
+            v = trellis_mse_ratio(bf, prior)
+            ratio_cache[bf] = v
+        return v
+
+    ref_ratio = _cached_ratio(ref_bits) if use_ratio_table else 1.0
+    base_per_role = ppe.get("base_per_role", {})
+    role_weights = prior.get("role_weights", {})
+    q = float(prior.get("q", 1.00045))
+    kappa_knots = prior.get("kappa_knots")
+    eb = 4.0
+    inv_eb = 1.0 / max(eb, 1e-12)
+    family_calibration = bool(prior.get("family_calibration", False))
+    params_weight_power = float(prior.get("params_weight_power", 0.0))
+    sens_alpha = float(prior.get("sensitivity_alpha", 1.0))
+    analytic_overhead = str(prior.get("byte_model", {}).get("overhead_mode", "flat")) == (
+        "analytic_suh_svh"
+    )
+    by_name = spec.by_key()
+
+    family_scale: dict[str, float] = {}
+    if family_calibration and proxy_errors:
+        fam_vals: dict[str, list[float]] = {}
+        all_vals: list[float] = []
+        for t in spec.trunk():
+            if t.name not in proxy_errors:
+                continue
+            fam = resolved_adapter.tensor_family(t.name)
+            err = float(proxy_errors[t.name]["err"])
+            fam_vals.setdefault(fam, []).append(err)
+            all_vals.append(err)
+        if all_vals:
+            all_vals.sort()
+            global_med = all_vals[len(all_vals) // 2]
+            for fam, vals in fam_vals.items():
+                vals.sort()
+                med = vals[len(vals) // 2]
+                family_scale[fam] = float(global_med / med) if med > 1e-30 else 1.0
+
+    early_cfg = floors.get("early_layer_min_bits")
+    el_max = int(early_cfg["max_layer"]) if isinstance(early_cfg, dict) else -1
+    allowed_cache: dict[tuple, list[float]] = {}
+    bytes_cache: dict[tuple, int] = {}
+
+    def _cached_bytes(t_shape: tuple[int, ...] | None, params: int, k: float) -> int:
+        key = (t_shape, params, float(k))
+        v = bytes_cache.get(key)
+        if v is None:
+            v = (
+                padded_exl3_data_bytes(t_shape, k)
+                if (t_shape is not None and len(t_shape) == 2)
+                else int(round(params * float(k) / 8.0))
+            )
+            bytes_cache[key] = v
+        return v
+
+    def _member_base(t, depth_m: float) -> float:
+        role_scale = float(role_weights.get(t.role, 1.0))
+        dm = (
+            depth_m * ((float(t.params) / 1e6) ** params_weight_power)
+            if params_weight_power
+            else depth_m
+        )
+        if proxy_errors and t.name in proxy_errors:
+            rec = proxy_errors[t.name]
+            k_meas = float(rec.get("k", ref_bits))
+            if use_ratio_table:
+                base = float(rec["err"]) * (ref_ratio / _cached_ratio(k_meas))
+            else:
+                base = float(rec["err"]) * (2.0 ** (-gamma * (ref_bits - k_meas)))
+            if family_calibration:
+                fam = resolved_adapter.tensor_family(t.name)
+                if fam in family_scale:
+                    return base * family_scale[fam] * role_scale * dm
+        else:
+            base = float(base_per_role.get(t.role, 0.01))
+        return base * role_scale * dm
+
+    groups_by_layer: dict[int, list] = {}
+    for g in super_groups:
+        groups_by_layer.setdefault(int(g.layer if g.layer is not None else 0), []).append(g)
+
+    group_members: dict[str, tuple[str, ...]] = {}
+    member_geom: dict[str, tuple[int, tuple[int, ...] | None]] = {}
+    layers: list[LayerSpec] = []
+    for li in range(int(spec.n_layers)):
+        l_groups = groups_by_layer.get(li, [])
+        if not l_groups:
+            continue
+        u = float(li) / max(int(spec.n_layers) - 1, 1)
+        depth_m = _depth_mult(u, prior)
+        is_edge = li < edge_layers or li >= int(spec.n_layers) - edge_layers
+        in_early = li <= el_max
+        tspecs: list[TensorSpec] = []
+        for g in l_groups:
+            members_ti = [by_name[m] for m in g.members]
+            group_members[g.group_id] = g.members
+            for mti in members_ti:
+                m_shape = tuple(int(x) for x in mti.shape) if analytic_overhead else None
+                member_geom[mti.name] = (int(mti.params), m_shape)
+            common: set[float] | None = None
+            for mti in members_ti:
+                ak = (is_edge, in_early, mti.role)
+                al = allowed_cache.get(ak)
+                if al is None:
+                    al = _resolve_allowed(
+                        prior,
+                        li,
+                        is_edge,
+                        False,
+                        trunk_allowed=allowed_bits_trunk,
+                        role=mti.role,
+                    )
+                    allowed_cache[ak] = al
+                al_set = set(al)
+                common = al_set if common is None else (common & al_set)
+            if not common:
+                raise ValueError(f"super-tensor group {g.group_id!r} has no shared bitrate options")
+            ks = sorted(common)
+            k_factors = np.array(
+                [
+                    (_cached_ratio(k) / ref_ratio)
+                    if use_ratio_table
+                    else (2.0 ** (-gamma * (k - ref_bits)))
+                    for k in ks
+                ],
+                dtype=np.float64,
+            )
+            bases = np.array([_member_base(mti, depth_m) for mti in members_ti], dtype=np.float64)
+            errs = bases[:, None] * k_factors[None, :]
+            if sensitivity is not None:
+                for mi, mti in enumerate(members_ti):
+                    if mti.name in sensitivity:
+                        s_val = sensitivity[mti.name]
+                        if isinstance(s_val, dict):
+                            errs[mi, :] = [_eval_sensitivity_curve(s_val, k) for k in ks]
+                        else:
+                            errs[mi, :] = float(s_val) * np.power(
+                                np.maximum(errs[mi, :], 0.0), sens_alpha
+                            )
+            if not np.all(np.isfinite(errs)) or np.any(errs < 0.0):
+                raise ValueError(f"non-finite or negative proxy error in group {g.group_id!r}")
+            total_costs = (eb * np.power(errs * inv_eb, q)).sum(axis=0)
+            total_bytes = [
+                sum(
+                    _cached_bytes(member_geom[mti.name][1], member_geom[mti.name][0], k)
+                    for mti in members_ti
+                )
+                for k in ks
+            ]
+            opts = [
+                TensorOption(bits=float(k), data_bytes=int(db), cost=float(c))
+                for k, db, c in zip(ks, total_bytes, total_costs, strict=False)
+            ]
+            single_shape = member_geom[members_ti[0].name][1] if len(members_ti) == 1 else None
+            tspecs.append(
+                TensorSpec(
+                    name=g.group_id,
+                    params=sum(int(mti.params) for mti in members_ti),
+                    role=g.role,
+                    layer=li,
+                    depth_u=u,
+                    options=opts,
+                    shape=single_shape,
+                    group_id=g.group_id,
+                )
+            )
+        if tspecs:
+            layers.append(
+                LayerSpec(
+                    index=li,
+                    u=u,
+                    kappa=kappa_at_layer(li, kappa_knots),
+                    tensors=tspecs,
+                )
+            )
+
+    head = spec.head()
+    if head is not None:
+        li = int(spec.n_layers)
+        allowed = _resolve_allowed(
+            prior,
+            li,
+            False,
+            True,
+            head_target=head_target,
+            allow_below_floor=allow_below_floor,
+        )
+        if not allow_below_floor and allowed[0] < head_floor - 1e-9:
+            raise ValueError(f"lm_head floor invariant violated: {allowed[0]} < {head_floor}")
+        base = _member_base(head, _depth_mult(1.0, prior))
+        h_shape = tuple(int(x) for x in head.shape) if analytic_overhead else None
+        member_geom[head.name] = (int(head.params), h_shape)
+        group_members[head.name] = (head.name,)
         opts = []
         for k in allowed:
-            err = _tensor_error_at(k, base, ref_bits, gamma)
+            if use_ratio_table:
+                err = base * (_cached_ratio(k) / ref_ratio)
+            else:
+                err = _tensor_error_at(k, base, ref_bits, gamma)
+            if sensitivity is not None and head.name in sensitivity:
+                s_val = sensitivity[head.name]
+                if isinstance(s_val, dict):
+                    err = _eval_sensitivity_curve(s_val, k)
+                else:
+                    err = float(s_val) * (max(err, 0.0) ** sens_alpha)
             opts.append(
                 TensorOption(
                     bits=float(k),
-                    data_bytes=int(round(head.params * float(k) / 8.0)),
+                    data_bytes=_cached_bytes(h_shape, int(head.params), float(k)),
                     cost=_tensor_cost(err, eb, q),
                 )
             )
@@ -883,11 +1546,12 @@ def build_layers(
                         depth_u=1.0,
                         options=opts,
                         is_head=True,
+                        shape=h_shape,
                     )
                 ],
             )
         )
-    return layers
+    return layers, group_members, member_geom
 
 
 @dataclass
@@ -933,6 +1597,183 @@ def compute_fixed_overhead_and_guards(spec, prior: dict) -> tuple[int, int, int,
     return trunk_overhead, head_overhead, nonquant_guard_bytes, analytic_overhead
 
 
+def predict_peak_vram_gib(
+    resident_bytes: int,
+    spec,
+    kv_bits: int = 4,
+    context_len: int = 8192,
+    has_ple_disk: bool = False,
+    os_platform: str = "linux",
+) -> dict:
+    """Parametric peak-VRAM predictor (Linux vs Windows WDDM) for ExLlamaV3 inference."""
+    if os_platform not in ("linux", "windows_wddm"):
+        raise ValueError(f"os_platform must be 'linux' or 'windows_wddm', got {os_platform!r}")
+    if kv_bits not in (4, 8, 16):
+        raise ValueError(f"kv_bits must be one of (4, 8, 16), got {kv_bits!r}")
+    if int(context_len) <= 0:
+        raise ValueError(f"context_len must be > 0, got {context_len!r}")
+    if int(resident_bytes) < 0:
+        raise ValueError(f"resident_bytes must be >= 0, got {resident_bytes!r}")
+
+    gib = float(1024**3)
+    resident_gib = float(resident_bytes) / gib
+
+    kv_elem_bytes = {4: 0.525, 8: 1.03, 16: 2.0}[int(kv_bits)]
+    kv_bytes = 0.0
+    gdn_state_bytes = 0.0
+    attn_layers_kv: dict[int, int] = {}
+    gdn_layers_vd: dict[int, int] = {}
+    has_moe = False
+    for t in spec.trunk():
+        li = int(t.layer if t.layer is not None else 0)
+        if t.role == "attn_kv" and len(t.shape) == 2:
+            attn_layers_kv[li] = attn_layers_kv.get(li, 0) + int(t.shape[0])
+        elif t.role == "ssm_out" and len(t.shape) == 2:
+            gdn_layers_vd[li] = int(t.shape[1])
+        elif t.role == "moe_expert":
+            has_moe = True
+
+    for kv_dim_sum in attn_layers_kv.values():
+        kv_bytes += float(kv_dim_sum) * float(context_len) * kv_elem_bytes
+
+    tc = (
+        spec.config.get("text_config")
+        if isinstance(spec.config, dict) and isinstance(spec.config.get("text_config"), dict)
+        else (spec.config if isinstance(spec.config, dict) else {})
+    )
+    key_hd = int(tc.get("linear_key_head_dim", 128) or 128)
+    for vd in gdn_layers_vd.values():
+        # FP32 recurrent matrix state per GDN layer: [num_v_heads, k_head_dim, v_head_dim] * 4 B.
+        gdn_state_bytes += float(vd) * float(key_hd) * 4.0
+
+    head = spec.head()
+    vocab = int(head.shape[0]) if (head is not None and len(head.shape) == 2) else 0
+    logits_gib = (float(vocab) * 2.0 * 256.0) / gib
+    scratch_gib = 0.55 if has_moe else 0.45
+    workspace_gib = scratch_gib + logits_gib
+    ple_staging_gib = 0.125 if has_ple_disk else 0.0
+
+    linux_overhead_gib = 0.55
+    windows_wddm_overhead_gib = 1.65
+    base_gib = resident_gib + (kv_bytes + gdn_state_bytes) / gib + workspace_gib + ple_staging_gib
+    linux_gib = base_gib + linux_overhead_gib
+    windows_wddm_gib = base_gib + windows_wddm_overhead_gib
+    selected_overhead = linux_overhead_gib if os_platform == "linux" else windows_wddm_overhead_gib
+    selected_peak = base_gib + selected_overhead
+
+    return {
+        "os_platform": os_platform,
+        "kv_bits": int(kv_bits),
+        "context_len": int(context_len),
+        "has_ple_disk": bool(has_ple_disk),
+        "resident_gib": round(resident_gib, 4),
+        "kv_cache_gib": round(kv_bytes / gib, 4),
+        "gdn_state_gib": round(gdn_state_bytes / gib, 4),
+        "workspace_gib": round(workspace_gib, 4),
+        "ple_staging_gib": round(ple_staging_gib, 4),
+        "driver_overhead_gib": round(selected_overhead, 4),
+        "selected_peak_gib": round(selected_peak, 4),
+        "linux_gib": round(linux_gib, 4),
+        "windows_wddm_gib": round(windows_wddm_gib, 4),
+        "fits_12gb_linux": linux_gib <= 12.0,
+        "fits_12gb_windows": windows_wddm_gib <= 12.0,
+        "fits_16gb_linux": linux_gib <= 16.0,
+        "fits_16gb_windows": windows_wddm_gib <= 16.0,
+        "fits_24gb_linux": linux_gib <= 24.0,
+        "fits_24gb_windows": windows_wddm_gib <= 24.0,
+    }
+
+
+def _check_alignment_warnings(spec) -> list[dict]:
+    warnings: list[dict] = []
+    for t in spec.trunk():
+        if t.role != "moe_shared" or len(t.shape) != 2:
+            continue
+        d0, d1 = int(t.shape[0]), int(t.shape[1])
+        if d0 % 128 != 0 or d1 % 128 != 0:
+            warnings.append(
+                {
+                    "name": t.name,
+                    "role": t.role,
+                    "shape": [d0, d1],
+                    "issue": "not_multiple_of_128",
+                }
+            )
+    return warnings
+
+
+def _audit_super_tensors(super_groups, choices: dict[str, float]) -> dict:
+    groups_by_layer: dict[int | None, int] = {}
+    moe_gu_by_layer: dict[int | None, set[float]] = {}
+    moe_down_by_layer: dict[int | None, set[float]] = {}
+    gate_up_mismatches = 0
+    kv_mismatches = 0
+    ple_kv_mismatches = 0
+    for g in super_groups:
+        groups_by_layer[g.layer] = groups_by_layer.get(g.layer, 0) + 1
+        vals = [float(choices[m]) for m in g.members if m in choices]
+        if g.role == "moe_expert":
+            for m in g.members:
+                if m not in choices:
+                    continue
+                if m.endswith((".gate_proj", ".up_proj")):
+                    moe_gu_by_layer.setdefault(g.layer, set()).add(float(choices[m]))
+                elif m.endswith(".down_proj"):
+                    moe_down_by_layer.setdefault(g.layer, set()).add(float(choices[m]))
+        if g.tie_reason in ("moe_uniform_gate_up", "moe_shared_gate_up", "dense_mlp_gate_up"):
+            if len(set(vals)) > 1:
+                gate_up_mismatches += 1
+        elif g.tie_reason == "attn_kv_pair":
+            if len(set(vals)) > 1:
+                kv_mismatches += 1
+        elif g.tie_reason == "ple_kv_pair":
+            if len(set(vals)) > 1:
+                ple_kv_mismatches += 1
+    mixed_moe_layers = sum(
+        1
+        for li in set(moe_gu_by_layer) | set(moe_down_by_layer)
+        if len(moe_gu_by_layer.get(li, set())) > 1 or len(moe_down_by_layer.get(li, set())) > 1
+    )
+    return {
+        "n_groups": len(super_groups),
+        "max_groups_per_layer": max(groups_by_layer.values(), default=0),
+        "mixed_moe_layers": mixed_moe_layers,
+        "gate_up_mismatches": gate_up_mismatches,
+        "kv_mismatches": kv_mismatches,
+        "ple_kv_mismatches": ple_kv_mismatches,
+    }
+
+
+def _find_prefill_int8_crossings(layers: list[LayerSpec], choices: dict[str, float]) -> list[dict]:
+    crossings: list[dict] = []
+    seen_groups: set[str] = set()
+    for lyr in layers:
+        for t in lyr.tensors:
+            if t.is_head or t.name not in choices or not t.options:
+                continue
+            chosen = float(choices[t.name])
+            min_opt = min(float(o.bits) for o in t.options)
+            if (
+                chosen > EXL3_INT8_PREFILL_MAX_K + 1e-9
+                and min_opt <= EXL3_INT8_PREFILL_MAX_K + 1e-9
+            ):
+                dedup_key = t.group_id if t.group_id is not None else t.name
+                if dedup_key in seen_groups:
+                    continue
+                seen_groups.add(dedup_key)
+                crossings.append(
+                    {
+                        "name": dedup_key,
+                        "role": t.role,
+                        "layer": t.layer,
+                        "chosen_bits": chosen,
+                        "min_option_bits": min_opt,
+                        "threshold_k": EXL3_INT8_PREFILL_MAX_K,
+                    }
+                )
+    return crossings
+
+
 def compile_allocation(
     spec,
     prior: dict,
@@ -941,9 +1782,10 @@ def compile_allocation(
     adapter=None,
     safety_margin_gb: float = 0.002,
     allowed_bits_trunk: list[float] | None = None,
-    head_bits: float | None = None,
+    head_bits: float | str | None = None,
     allow_partial_proxy: bool = False,
     allow_below_floor: bool = False,
+    sensitivity: dict[str, float | dict[float, float]] | None = None,
 ) -> dict:
     """Solve the global DP and return allocation dict + recipe YAML + floor checks."""
     validate_prior(prior)
@@ -955,25 +1797,31 @@ def compile_allocation(
         raise ValueError(f"safety_margin_gb must be finite and >= 0, got {safety_margin_gb!r}")
     floors = prior.get("floors", {})
     head_floor = float(floors.get("head_bits", 6.0))
-    head_target = head_floor if head_bits is None else float(head_bits)
+    parsed_head = _parse_head_bits(head_bits)
+    is_head_auto = isinstance(parsed_head, str) and parsed_head == "auto"
+    head_target: float | str = head_floor if parsed_head is None else parsed_head
     embed_bits = float(floors.get("embed_bits", 16.0))
     mtp_bits = float(floors.get("mtp_bits", 5.0))
     vision_bits = float(floors.get("vision_bits", 6.0))
     if not math.isfinite(head_floor) or head_floor < 6.0 - 1e-9:
         raise ValueError(f"prior lm_head floor {head_floor} violates hard >=6-bit invariant")
-    if not math.isfinite(head_target) or (
-        not allow_below_floor and head_target < head_floor - 1e-9
-    ):
-        raise ValueError(f"lm_head target {head_target} below prior floor {head_floor}")
-    if head_target not in ALLOWED_BITRATES:
-        raise ValueError(f"lm_head target {head_target} not in allowed EXL3 bitrates")
-    allowed_head = floors.get("allowed_bits_head") or prior.get("allowed_bits_head")
-    if (
-        not allow_below_floor
-        and allowed_head
-        and float(head_target) not in {float(x) for x in allowed_head}
-    ):
-        raise ValueError(f"lm_head target {head_target} not in allowed head targets {allowed_head}")
+    allowed_head_set = _resolve_allowed(
+        prior,
+        None,
+        False,
+        True,
+        head_target=head_target,
+        allow_below_floor=allow_below_floor,
+    )
+    if not is_head_auto:
+        ht = float(head_target)
+        if not allow_below_floor and ht < head_floor - 1e-9:
+            raise ValueError(f"lm_head target {ht} below prior floor {head_floor}")
+        if ht not in ALLOWED_BITRATES:
+            raise ValueError(f"lm_head target {ht} not in allowed EXL3 bitrates")
+        allowed_head = floors.get("allowed_bits_head") or prior.get("allowed_bits_head")
+        if not allow_below_floor and allowed_head and ht not in {float(x) for x in allowed_head}:
+            raise ValueError(f"lm_head target {ht} not in allowed head targets {allowed_head}")
     if not math.isfinite(embed_bits) or abs(embed_bits - 16.0) > 1e-9:
         raise ValueError(f"prior embed bits {embed_bits} violates host BF16 (-eb 16) invariant")
     if not math.isfinite(mtp_bits) or mtp_bits < 5.0 - 1e-9:
@@ -996,97 +1844,161 @@ def compile_allocation(
                 "pass allow_partial_proxy=True (--allow-partial-proxy) to allow fallback"
             )
     head = spec.head()
+    if sensitivity is not None:
+        if not sensitivity:
+            raise ValueError("sensitivity is empty; pass sensitivity=None to disable")
+        valid_names = {t.name for t in spec.trunk()}
+        if head is not None:
+            valid_names.add(head.name)
+        if not (valid_names & set(sensitivity.keys())):
+            raise ValueError("sensitivity matched 0 tensors in model spec")
     trunk_overhead, head_overhead, nonquant_guard_bytes, analytic_overhead = (
         compute_fixed_overhead_and_guards(spec, prior)
     )
+    resolved_adapter = _resolve_adapter_for_spec(spec, adapter)
+    super_groups = resolved_adapter.super_tensor_groups(spec, prior)
 
-    layers = build_layers(
+    layers, group_members, _member_geom = _build_grouped_dp_layers(
         spec,
         prior,
+        super_groups,
         proxy_errors,
-        adapter=adapter,
-        allowed_bits_trunk=allowed_bits_trunk,
-        head_bits=head_target,
-        allow_below_floor=allow_below_floor,
+        resolved_adapter,
+        allowed_bits_trunk,
+        head_target,
+        allow_below_floor,
+        sensitivity,
     )
-    n_trunk_tensors = sum(len(lyr.tensors) for lyr in layers if lyr.index < int(spec.n_layers))
+    all_zero_kappa = all(abs(float(lyr.kappa)) <= 1e-18 for lyr in layers)
+    trunk_list = spec.trunk()
+    n_trunk_tensors = len(trunk_list)
     fixed_overheads = trunk_overhead + head_overhead
     budget_bytes = int(round(float(resident_budget_gb) * 1e9))
     # keep a small safety margin below the hard cap (scaled down for tiny test budgets)
     margin_bytes = int(min(round(float(safety_margin_gb) * 1e9), max(0.0, 0.0005 * budget_bytes)))
     budget_bytes = int(budget_bytes - margin_bytes)
     data_budget = budget_bytes - fixed_overheads - nonquant_guard_bytes
-    choices, data_bytes, kld = _allocate_dp(layers, data_budget)
+    group_choices, data_bytes, kld = _allocate_dp(layers, data_budget)
+    choices: dict[str, float] = {}
+    for gid, k_val in group_choices.items():
+        kf = float(k_val)
+        for m in group_members[gid]:
+            choices[m] = kf
     overhead_bytes = fixed_overheads
     predicted_resident_bytes = data_bytes + overhead_bytes + nonquant_guard_bytes
 
     # invariant checks
+    head_target_ok = True
     if head is not None:
         if head.name not in choices:
             raise ValueError("lm_head not inside DP choices")
         hk = float(choices[head.name])
         if not allow_below_floor and hk < head_floor - 1e-9:
             raise ValueError(f"lm_head K={hk} violates >= {head_floor} floor")
-        if abs(hk - head_target) > 1e-9:
-            raise ValueError(f"lm_head K={hk} != target {head_target}")
+        if is_head_auto:
+            head_target_ok = hk in set(allowed_head_set)
+            if not head_target_ok:
+                raise ValueError(f"lm_head auto choice K={hk} not in {allowed_head_set}")
+        else:
+            ht = float(head_target)
+            head_target_ok = abs(hk - ht) <= 1e-9
+            if not head_target_ok:
+                raise ValueError(f"lm_head K={hk} != target {ht}")
+    allowed_check = set(ALLOWED_BITRATES) | {float(x) for x in prior.get("allowed_bits", ())}
     for k, v in choices.items():
-        if float(v) not in ALLOWED_BITRATES and float(v) not in prior.get(
-            "allowed_bits", ALLOWED_BITRATES
-        ):
+        if float(v) not in allowed_check:
             raise ValueError(f"{k}: bitrate {v} not allowed")
     if predicted_resident_bytes > int(round(float(resident_budget_gb) * 1e9)):
         raise ValueError(
             f"predicted resident {predicted_resident_bytes / 1e9:.4f} GB > budget {resident_budget_gb} GB"
         )
 
-    # accounting by group
-    trunk_choices = {k: v for k, v in choices.items() if head is None or k != head.name}
+    # accounting by group (uses exact 16x16 tile padding from precomputed option bytes)
     trunk_data = sum(
-        int(round(t.params * trunk_choices[t.name] / 8.0))
+        _option_bytes(t, group_choices[t.name])
         for lyr in layers
         if lyr.index < int(spec.n_layers)
         for t in lyr.tensors
     )
-    head_data = int(round(head.params * choices[head.name] / 8.0)) if head is not None else 0
+    head_data = sum(
+        _option_bytes(t, group_choices[t.name])
+        for lyr in layers
+        if lyr.index >= int(spec.n_layers)
+        for t in lyr.tensors
+    )
+    super_summary = _audit_super_tensors(super_groups, choices)
+    alignment_warnings = _check_alignment_warnings(spec)
+    prefill_int8_crossings = _find_prefill_int8_crossings(layers, group_choices)
+    peak_vram = predict_peak_vram_gib(
+        predicted_resident_bytes,
+        spec,
+        kv_bits=4,
+        context_len=8192,
+        has_ple_disk=any(t.is_sidecar for t in spec.tensors),
+        os_platform="linux",
+    )
     embed = spec.embed()
     embed_bytes = int(round(embed.params * embed_bits / 8.0)) if embed is not None else 0
     mtp_bytes = sum(int(round(t.params * mtp_bits / 8.0)) for t in spec.mtp())
     vision_bytes = sum(int(round(t.params * vision_bits / 8.0)) for t in spec.vision())
-    trunk_params = sum(t.params for t in spec.trunk())
-    quant_tensors = [(t, choices[t.name]) for t in spec.trunk() if t.name in choices]
-    if head is not None:
-        quant_tensors.append((head, choices[head.name]))
+    trunk_params = 0
+    trunk_bits_num = 0.0
     hist: dict[str, int] = {}
     role_hist: dict[str, dict[str, int]] = {}
-    for t, k in quant_tensors:
-        hist[str(k)] = hist.get(str(k), 0) + 1
-        role_hist.setdefault(t.role, {})
-        role_hist[t.role][str(k)] = role_hist[t.role].get(str(k), 0) + 1
+    n_buckets = 4
+    bucket_bounds = [
+        (
+            int(round(b * spec.n_layers / n_buckets)),
+            int(round((b + 1) * spec.n_layers / n_buckets)),
+        )
+        for b in range(n_buckets)
+    ]
+    bucket_p = [0] * n_buckets
+    bucket_num = [0.0] * n_buckets
+    bucket_hist: list[dict[str, int]] = [{} for _ in range(n_buckets)]
+    n_quant_tensors = 0
+    for t in trunk_list:
+        trunk_params += t.params
+        k = choices.get(t.name)
+        if k is None:
+            continue
+        n_quant_tensors += 1
+        trunk_bits_num += t.params * k
+        ks = str(k)
+        hist[ks] = hist.get(ks, 0) + 1
+        rh = role_hist.setdefault(t.role, {})
+        rh[ks] = rh.get(ks, 0) + 1
+        if t.layer is not None:
+            li = int(t.layer)
+            for b, (lo, hi) in enumerate(bucket_bounds):
+                if lo <= li < hi:
+                    bucket_p[b] += t.params
+                    bucket_num[b] += t.params * k
+                    bh = bucket_hist[b]
+                    bh[ks] = bh.get(ks, 0) + 1
+                    break
+    all_quant_params = trunk_params
+    if head is not None:
+        hk = choices[head.name]
+        hks = str(hk)
+        n_quant_tensors += 1
+        all_quant_params += head.params
+        hist[hks] = hist.get(hks, 0) + 1
+        rh = role_hist.setdefault(head.role, {})
+        rh[hks] = rh.get(hks, 0) + 1
     role_mean_bits = {}
     for role, h in role_hist.items():
         n = sum(h.values())
         role_mean_bits[role] = sum(float(k) * c for k, c in h.items()) / max(n, 1)
     depth_profile = {}
-    n_buckets = 4
-    for b in range(n_buckets):
-        lo = int(round(b * spec.n_layers / n_buckets))
-        hi = int(round((b + 1) * spec.n_layers / n_buckets))
-        items = [
-            (t, choices[t.name])
-            for t in spec.trunk()
-            if t.layer is not None and lo <= t.layer < hi and t.name in choices
-        ]
-        if items:
-            p_sum = sum(t.params for t, _ in items)
-            mean_bits = sum(t.params * k for t, k in items) / max(p_sum, 1)
+    for b, (lo, hi) in enumerate(bucket_bounds):
+        if bucket_p[b] > 0:
             depth_profile[f"layers_{lo}_{hi - 1}"] = {
-                "mean_bits": round(float(mean_bits), 4),
-                "hist": _count_hist([k for _, k in items]),
+                "mean_bits": round(float(bucket_num[b] / bucket_p[b]), 4),
+                "hist": {k: bucket_hist[b][k] for k in sorted(bucket_hist[b], key=float)},
             }
-    clean_choices = {k: v for k, v in choices.items()}
-    avg_bits_trunk = sum(
-        t.params * choices[t.name] for t in spec.trunk() if t.name in choices
-    ) / max(trunk_params, 1)
+    clean_choices = dict(choices)
+    avg_bits_trunk = trunk_bits_num / max(trunk_params, 1)
     # ExLlamaV3 recipes cover only "bits"-budgeted trunk tensors; head/MTP/vision take -hb/-mb/-vb.
     # lm_head is still chosen inside the global DP above (strict >= 6 floor); its selected bitrate
     # is surfaced as head_bits_for_convert and passed as -hb.
@@ -1120,17 +2032,31 @@ def compile_allocation(
         "nonquant_guard_bytes": int(nonquant_guard_bytes),
         "overhead_mode": "analytic_suh_svh" if analytic_overhead else "flat",
         "n_trunk_tensors": int(n_trunk_tensors),
-        "n_quant_tensors": len(quant_tensors),
+        "n_quant_tensors": n_quant_tensors,
         "trunk_params": int(trunk_params),
         "avg_bits_trunk": round(float(avg_bits_trunk), 4),
-        "avg_bits_all_quant": round(
-            float(data_bytes * 8 / max(sum(t.params for t, _ in quant_tensors), 1)), 4
-        ),
+        "avg_bits_all_quant": round(float(data_bytes * 8 / max(all_quant_params, 1)), 4),
         "histogram": {k: hist[k] for k in sorted(hist, key=float)},
         "role_histogram": role_hist,
         "role_mean_bits": {k: round(v, 3) for k, v in sorted(role_mean_bits.items())},
         "depth_profile": depth_profile,
         "predicted_kld_proxy": kld,
+        "objective_mode": "additive" if all_zero_kappa else "compounding",
+        "exl3_int8_prefill_max_k": EXL3_INT8_PREFILL_MAX_K,
+        "super_tensor_summary": super_summary,
+        "alignment_warnings": alignment_warnings,
+        "prefill_int8_crossings": prefill_int8_crossings,
+        "predicted_peak_vram_gib": {
+            "linux_gib": peak_vram["linux_gib"],
+            "windows_wddm_gib": peak_vram["windows_wddm_gib"],
+            "fits_12gb_linux": peak_vram["fits_12gb_linux"],
+            "fits_12gb_windows": peak_vram["fits_12gb_windows"],
+            "fits_16gb_linux": peak_vram["fits_16gb_linux"],
+            "fits_16gb_windows": peak_vram["fits_16gb_windows"],
+            "fits_24gb_linux": peak_vram["fits_24gb_linux"],
+            "fits_24gb_windows": peak_vram["fits_24gb_windows"],
+            "detail": peak_vram,
+        },
         "head_bits_for_convert": float(choices[head.name]) if head is not None else None,
         "floors": {
             "head_bits": head_floor,
@@ -1144,8 +2070,8 @@ def compile_allocation(
             "lm_head_in_global_dp": head is not None and head.name in choices,
             "lm_head_bits": float(choices[head.name]) if head is not None else None,
             "lm_head_floor_ok": (head is None) or float(choices[head.name]) >= head_floor - 1e-9,
-            "lm_head_target_ok": (head is None)
-            or abs(float(choices[head.name]) - head_target) < 1e-9,
+            "lm_head_target_ok": head_target_ok,
+            "lm_head_auto_dp": is_head_auto,
             "embed_host_bits": embed_bits,
             "mtp_floor_bits": mtp_bits,
             "allowed_bitrates": list(prior.get("allowed_bits", ALLOWED_BITRATES)),
@@ -1154,6 +2080,7 @@ def compile_allocation(
             "byte_cap_ok": predicted_resident_bytes <= int(round(float(resident_budget_gb) * 1e9)),
         },
         "proxy_source": "measured" if proxy_errors else "prior",
+        "sensitivity_source": "measured" if sensitivity is not None else "none",
         "prior_version": prior.get("version"),
         "choices": clean_choices,
     }
@@ -1200,6 +2127,11 @@ def main(argv: list[str] | None = None) -> int:
         "--proxy-log", default=None, help="EXL3 conversion log or JSON with measured proxy errors"
     )
     ap.add_argument(
+        "--sensitivity",
+        default=None,
+        help="optional sc_measure.py suffix-KLD sensitivity JSON ({key: S_t} or {key: {k: kld}})",
+    )
+    ap.add_argument(
         "--target-bpw",
         type=float,
         default=None,
@@ -1207,9 +2139,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--head-bits",
-        type=float,
         default=None,
-        help="optional lm_head target (>= prior floor; e.g. 6 or 8)",
+        help="optional lm_head target ('auto' for DP choice, or float bitrate >= prior floor)",
     )
     ap.add_argument("--out-recipe", required=True)
     ap.add_argument("--out-json", required=True)
@@ -1264,7 +2195,16 @@ def main(argv: list[str] | None = None) -> int:
         else (Path(__file__).resolve().parents[1] / "priors" / adapter.prior_filename)
     )
     prior = load_prior(prior_path)
-    proxy = load_proxy_errors(args.proxy_log, adapter=adapter) if args.proxy_log else None
+    parsed_head_bits = _parse_head_bits(args.head_bits)
+    is_head_auto = isinstance(parsed_head_bits, str) and parsed_head_bits == "auto"
+    proxy = (
+        load_proxy_errors(args.proxy_log, adapter=adapter, include_head=is_head_auto)
+        if args.proxy_log
+        else None
+    )
+    sensitivity = (
+        load_sensitivity_file(args.sensitivity, adapter=adapter) if args.sensitivity else None
+    )
     budget_gb = args.resident_budget_gb
     trunk_allowed = None
     trunk = spec.trunk()
@@ -1275,7 +2215,7 @@ def main(argv: list[str] | None = None) -> int:
     overhead = trunk_overhead + head_overhead
     trunk_params = sum(t.params for t in trunk)
     head_floor = float(prior.get("floors", {}).get("head_bits", 6.0))
-    hb = float(args.head_bits) if args.head_bits is not None else head_floor
+    hb = head_floor if (parsed_head_bits is None or is_head_auto) else float(parsed_head_bits)
     head_bytes = int(round(head.params * hb / 8.0)) if head is not None else 0
     mid_bits = prior.get("allowed_bits_mid") or prior.get("allowed_bits", ALLOWED_BITRATES)
     max_mid = max(float(x) for x in mid_bits)
@@ -1303,9 +2243,10 @@ def main(argv: list[str] | None = None) -> int:
         proxy_errors=proxy,
         adapter=adapter,
         allowed_bits_trunk=trunk_allowed,
-        head_bits=args.head_bits,
+        head_bits=parsed_head_bits,
         allow_partial_proxy=bool(args.allow_partial_proxy),
         allow_below_floor=bool(args.allow_below_floor),
+        sensitivity=sensitivity,
     )
     atomic_write_text(args.out_recipe, res["recipe_yaml"])
     atomic_write_text(args.out_json, json.dumps(res["allocation"], indent=1))
