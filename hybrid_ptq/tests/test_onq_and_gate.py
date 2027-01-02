@@ -486,13 +486,15 @@ class TestGateAndRecover(unittest.TestCase):
         self.assertTrue(torch.allclose(applied["svh"], orig["svh"]["a"]))
 
     def test_recover_config_validation(self):
-        ot.RecoverConfig(lr_svh=2.5e-4, grad_clip=0.5, seq_cap=4096).validate()
+        ot.RecoverConfig(lr_svh=2.5e-4, grad_clip=0.5, seq_cap=4096, chunk_len=4096).validate()
+        # B11 fix (v1.1.0 Goal 3): seq_cap > 4096 allowed with chunk_len <= 4096 (warm-state TBPTT)
+        ot.RecoverConfig(lr_svh=2.5e-4, grad_clip=0.5, seq_cap=16384, chunk_len=4096).validate()
         with self.assertRaises(ValueError):
             ot.RecoverConfig(lr_svh=6e-4).validate()
         with self.assertRaises(ValueError):
             ot.RecoverConfig(grad_clip=1.0).validate()
         with self.assertRaises(ValueError):
-            ot.RecoverConfig(seq_cap=8192).validate()
+            ot.RecoverConfig(chunk_len=8192).validate()
         # warmup + cosine schedule starts small and decays to ~0
         self.assertLess(ot.cosine_lr(0, 80, 2.5e-4, 0.08), 2.5e-4)
         self.assertLess(ot.cosine_lr(79, 80, 2.5e-4, 0.08), 1e-5)

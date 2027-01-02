@@ -244,14 +244,17 @@ def iter_chunk_logits(
 
 
 def _cell_loss(p, log_p, q, log_q, eps: float = 1e-9) -> torch.Tensor:
-    """Candidate-wise Dynamic KL cell loss: (p - q) * (log p - log q) >= 0, reverse-KL safe."""
-    alpha = (p / (p + q + eps)).detach()
-    p_safe = p.clamp_min(eps)
-    q_safe = q.clamp_min(eps)
-    log_p_safe = torch.where(p > 0, log_p, torch.log(p_safe))
-    log_q_safe = torch.where(q > 0, log_q, torch.log(q_safe))
-    term_p = alpha * p * (log_p_safe - log_q_safe)
-    term_q = (1.0 - alpha) * q * (log_q_safe - log_p_safe)
+    """Candidate-wise Dynamic KL cell loss: >= 0, reverse-KL safe, zero 1e-9 floor distortion."""
+    del eps  # Retained in signature for backward compatibility; use exact tiny floor instead.
+    tiny = float(torch.finfo(torch.float32).tiny)
+    denom = (p + q).clamp_min(tiny)
+    alpha = (p / denom).detach()
+    log_tiny = math.log(tiny)
+    log_p_safe = torch.where(p > 0, log_p, torch.full_like(log_p, log_tiny))
+    log_q_safe = torch.where(q > 0, log_q, torch.full_like(log_q, log_tiny))
+    zeros = torch.zeros_like(p)
+    term_p = torch.where(p > 0, alpha * p * (log_p_safe - log_q_safe), zeros)
+    term_q = torch.where(q > 0, (1.0 - alpha) * q * (log_q_safe - log_p_safe), zeros)
     return term_p + term_q
 
 
@@ -267,15 +270,16 @@ def dynamic_kl_from_logits(
 ):
     c, v = logits.shape
     dev = logits.device
+    tiny = float(torch.finfo(torch.float32).tiny)
     logits = mask_padded_vocab(logits.float(), valid_vocab)
     log_q_full = F.log_softmax(logits, dim=-1)
     t_idx = teacher_idx.to(dev)
     t_logp = teacher_logp.float().to(dev)
     p_t = t_logp.exp()
     if teacher_tail is None:
-        p_tail = torch.clamp(1.0 - p_t.sum(dim=1), min=eps)
+        p_tail = (1.0 - p_t.sum(dim=1)).clamp_min(0.0)
     else:
-        p_tail = torch.clamp(teacher_tail.float().to(dev), min=eps)
+        p_tail = teacher_tail.float().to(dev).clamp_min(0.0)
     logq_t = log_q_full.gather(1, t_idx)
     q_t = logq_t.exp()
     if student_topk and student_topk > 0:
@@ -284,17 +288,20 @@ def dynamic_kl_from_logits(
         s_logq, s_idx = torch.topk(log_q_full, k=k_s, dim=-1)
         dup = (s_idx.unsqueeze(-1) == t_idx.unsqueeze(1)).any(dim=-1)
         v_rem = max(v_eff - t_idx.shape[1], 1)
+        # Unbiased uniform residual per non-teacher token (no 1e-9 distortion clamp).
         p_u = p_tail / float(v_rem)
         n_nondup = (~dup).to(p_tail.dtype).sum(dim=1)
-        p_s = torch.where(dup, torch.zeros_like(s_logq), p_u.unsqueeze(1).expand_as(s_logq))
-        log_p_s = torch.where(
-            dup,
-            torch.zeros_like(s_logq),
-            torch.log(p_u.clamp_min(eps)).unsqueeze(1).expand_as(s_logq),
+        zeros_s = torch.zeros_like(s_logq)
+        p_s = torch.where(dup, zeros_s, p_u.unsqueeze(1).expand_as(s_logq))
+        log_p_u = torch.where(
+            p_u > 0,
+            torch.log(p_u.clamp_min(tiny)),
+            torch.full_like(p_u, math.log(tiny)),
         )
-        q_s = torch.where(dup, torch.zeros_like(s_logq), s_logq.exp())
-        logq_s = torch.where(dup, torch.zeros_like(s_logq), s_logq)
-        p_tail_rem = torch.clamp(p_tail - n_nondup * p_u, min=eps)
+        log_p_s = torch.where(dup, zeros_s, log_p_u.unsqueeze(1).expand_as(s_logq))
+        q_s = torch.where(dup, zeros_s, s_logq.exp())
+        logq_s = torch.where(dup, zeros_s, s_logq)
+        p_tail_rem = (p_tail - n_nondup * p_u).clamp_min(0.0)
         p = torch.cat([p_t, p_s], dim=1)
         log_p = torch.cat([t_logp, log_p_s], dim=1)
         q = torch.cat([q_t, q_s], dim=1)
@@ -303,14 +310,25 @@ def dynamic_kl_from_logits(
         p_tail_rem = p_tail
         p, log_p, q, log_q = p_t, t_logp, q_t, logq_t
     q_sum = q.sum(dim=1)
-    q_tail = torch.clamp(1.0 - q_sum, min=eps)
+    q_tail = (1.0 - q_sum).clamp_min(0.0)
+    log_p_tail = torch.where(
+        p_tail_rem > 0,
+        torch.log(p_tail_rem.clamp_min(tiny)),
+        torch.zeros_like(p_tail_rem),
+    )
+    q_tail_floor = 1e-12
+    log_q_tail = torch.where(
+        q_tail > q_tail_floor,
+        torch.log(q_tail.clamp_min(q_tail_floor)),
+        torch.full_like(q_tail, math.log(q_tail_floor)),
+    )
     p_all = torch.cat([p, p_tail_rem.unsqueeze(1)], dim=1)
-    log_p_all = torch.cat([log_p, torch.log(p_tail_rem).unsqueeze(1)], dim=1)
+    log_p_all = torch.cat([log_p, log_p_tail.unsqueeze(1)], dim=1)
     q_all = torch.cat([q, q_tail.unsqueeze(1)], dim=1)
-    log_q_all = torch.cat([log_q, torch.log(q_tail).unsqueeze(1)], dim=1)
+    log_q_all = torch.cat([log_q, log_q_tail.unsqueeze(1)], dim=1)
     cells = _cell_loss(p_all, log_p_all, q_all, log_q_all, eps=eps)
     row_loss = cells.sum(dim=1)
-    kl = (p_all * (log_p_all - log_q_all)).sum(dim=1)
+    kl = torch.where(p_all > 0, p_all * (log_p_all - log_q_all), torch.zeros_like(p_all)).sum(dim=1)
     mask = (
         torch.ones(c, dtype=torch.bool, device=dev) if gen_mask is None else gen_mask.to(dev).bool()
     )
@@ -403,6 +421,7 @@ class _ChunkedLMHeadKL(_AutogradFnBase):
         need_suh_grad,
         metrics,
         valid_vocab,
+        total_masked_tokens,
     ):
         t = hidden.shape[0]
         total_loss = total_kl = 0.0
@@ -437,7 +456,12 @@ class _ChunkedLMHeadKL(_AutogradFnBase):
                     del logits, yb
             if count == 0:
                 raise ValueError("_ChunkedLMHeadKL scored 0 tokens (empty gen_mask or input)")
-            loss_mean = total_loss / count
+            norm_denom = (
+                int(total_masked_tokens)
+                if (total_masked_tokens is not None and int(total_masked_tokens) > 0)
+                else count
+            )
+            loss_mean = total_loss / norm_denom
             kl_mean = total_kl / count
             if not (math.isfinite(loss_mean) and math.isfinite(kl_mean)):
                 raise ValueError(
@@ -465,9 +489,18 @@ class _ChunkedLMHeadKL(_AutogradFnBase):
         ctx.has_tail = teacher_tail is not None
         ctx.has_mask = gen_mask is not None
         ctx.count = count
+        ctx.norm_denom = norm_denom
         ctx.valid_vocab = valid_vocab
         if metrics is not None:
-            metrics.update({"loss_mean": loss_mean, "kl_mean": kl_mean, "count": count})
+            metrics.update(
+                {
+                    "loss_mean": total_loss / count,
+                    "loss_weighted": loss_mean,
+                    "kl_mean": kl_mean,
+                    "count": count,
+                    "norm_denom": norm_denom,
+                }
+            )
         return torch.tensor(loss_mean * loss_scale, dtype=torch.float32, device=hidden.device)
 
     @staticmethod
@@ -503,7 +536,7 @@ class _ChunkedLMHeadKL(_AutogradFnBase):
                         student_topk=ctx.student_topk,
                         valid_vocab=ctx.valid_vocab,
                     )
-                    loss = (row_loss * mask.to(row_loss.dtype)).sum() / ctx.count
+                    loss = (row_loss * mask.to(row_loss.dtype)).sum() / ctx.norm_denom
                     loss.backward()
                     grad_hidden[s:e] = h.grad
                     if ctx.need_svh_grad:
@@ -537,6 +570,7 @@ class _ChunkedLMHeadKL(_AutogradFnBase):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -549,11 +583,12 @@ def chunked_lm_head_dynamic_kl(
     teacher_tail=None,
     gen_mask=None,
     chunk_size=256,
-    student_topk=64,
+    student_topk=16,
     loss_scale=1.0,
     metrics=None,
     suh_mult=None,
     valid_vocab: int | None = None,
+    total_masked_tokens: int | None = None,
 ):
     if suh_mult is None:
         suh_mult = torch.ones(layer.in_features, dtype=torch.float32, device=hidden.device)
@@ -573,6 +608,7 @@ def chunked_lm_head_dynamic_kl(
         bool(suh_mult.requires_grad),
         metrics,
         valid_vocab,
+        total_masked_tokens,
     )
 
 
@@ -1090,26 +1126,37 @@ class RecoverConfig:
     lr_svh: float = 2.5e-4
     lr_norm: float = 2.5e-5
     weight_decay: float = 0.0
+    dense_anchor_l2: float = 0.0
     betas: tuple[float, float] = (0.9, 0.95)
     warmup_frac: float = 0.08
     grad_clip: float = 0.5
     grad_accum: int = 4
     lm_head_chunk: int = 256
-    student_topk: int = 64
+    student_topk: int = 16
     teacher_topk: int = 64
     seq_cap: int = 4096
+    chunk_len: int = 4096
     alpha_fallback: tuple[float, ...] = (1.0, 0.75, 0.5)
     device_vram_gb: float = 24.0
+    enable_tbptt: bool = False
+    tbptt_phase_a_steps: int = 50
+    tbptt_long_prefix_len: int = 12288
+    tbptt_long_prefix_every: int = 4
+    indexer_compress_ratio: int = 4
 
     def validate(self):
         if int(self.seq_cap) < 1:
             raise ValueError(f"seq_cap must be >= 1, got {self.seq_cap}")
+        if int(self.chunk_len) < 1:
+            raise ValueError(f"chunk_len must be >= 1, got {self.chunk_len}")
         if not (2e-4 <= float(self.lr_svh) <= 3e-4):
             raise ValueError(f"lr_svh {self.lr_svh} outside stabilized range [2e-4, 3e-4]")
         if float(self.grad_clip) > 0.5 + 1e-9:
             raise ValueError(f"grad_clip {self.grad_clip} exceeds 0.5")
-        if int(self.seq_cap) > 4096 and float(self.device_vram_gb) <= 24.5:
-            raise ValueError("seq_cap > 4096 unsafe on 24 GB")
+        if int(self.chunk_len) > 4096 and float(self.device_vram_gb) <= 24.5:
+            raise ValueError("chunk_len > 4096 unsafe on 24 GB")
+        if float(self.dense_anchor_l2) < 0.0 or not math.isfinite(float(self.dense_anchor_l2)):
+            raise ValueError(f"dense_anchor_l2 must be finite and >= 0, got {self.dense_anchor_l2}")
         return self
 
 
@@ -1163,6 +1210,248 @@ def apply_params(exl3_modules: dict, norm_modules: dict, params: dict) -> dict:
     return counts
 
 
+def filter_nonzero_mask_segments(segs: list[dict], seq_cap: int) -> list[dict]:
+    """Pre-filter segments to guarantee > 0 masked tokens after truncation to ``seq_cap`` (B9)."""
+    out: list[dict] = []
+    cap = int(seq_cap)
+    for s in segs:
+        gm = s["gen_mask"]
+        if len(s["input_ids"]) > cap:
+            gm = gm[:cap].clone()
+            gm[-1] = False
+        if int(gm.bool().sum().item()) > 0:
+            out.append(s)
+    if not out:
+        raise ValueError(f"all {len(segs)} segments have 0 masked tokens after seq_cap={cap}")
+    return out
+
+
+def apply_dense_anchor_l2(
+    params: list[torch.nn.Parameter],
+    anchors: list[torch.Tensor],
+    anchor_l2: float,
+) -> None:
+    """Add anchored L2 gradient ``anchor_l2 * (p - p_0)`` in place for dense params with grads."""
+    lam = float(anchor_l2)
+    if lam <= 0.0:
+        return
+    with torch.no_grad():
+        for p, a0 in zip(params, anchors, strict=True):
+            if p.grad is None:
+                continue
+            p.grad.add_(
+                p.detach().float().sub(a0.to(device=p.device, dtype=torch.float32)), alpha=lam
+            )
+
+
+def _train_segment_27b(
+    student,
+    lm_head,
+    seg: dict,
+    *,
+    cap: int,
+    chunk_len: int,
+    prefix_no_grad_len: int,
+    lm_head_chunk: int,
+    student_topk: int,
+    loss_scale: float,
+    device: str,
+    valid_vocab: int | None,
+) -> dict:
+    """Run one segment (single-chunk or warm-state chunked TBPTT) and accumulate grads."""
+    from . import tbptt_cache
+
+    ids, idx, logp, tail, gm = (
+        seg["input_ids"],
+        seg["idx"],
+        seg["logp"],
+        seg["tail"],
+        seg["gen_mask"],
+    )
+    if ids.numel() > cap:
+        ids, idx, logp, tail = ids[:cap], idx[:cap], logp[:cap], tail[:cap]
+        gm = gm[:cap].clone()
+        gm[-1] = False
+    seq_t = int(ids.numel())
+    eff_prefix = min(int(prefix_no_grad_len), max(0, seq_t - 1))
+    if eff_prefix == 0 and seq_t <= int(chunk_len):
+        if int(gm.bool().sum().item()) == 0:
+            raise ValueError("segment has 0 masked tokens after truncation")
+        hidden = hidden_from_ids(student, ids.to(device), device=device)
+        metrics: dict = {}
+        loss = chunked_lm_head_dynamic_kl(
+            hidden,
+            lm_head.unit_layer,
+            lm_head.svh,
+            idx.to(device),
+            logp.to(device),
+            tail.to(device),
+            gm.to(device),
+            chunk_size=lm_head_chunk,
+            student_topk=student_topk,
+            loss_scale=loss_scale,
+            metrics=metrics,
+            suh_mult=lm_head.suh_mult,
+            valid_vocab=valid_vocab,
+        )
+        loss.backward()
+        del hidden, loss
+        return metrics
+
+    # Warm-state chunked TBPTT: no_grad prefix builds FP32 boundary state; backward chunks
+    # run <= chunk_len without mutating prefix snapshot across gradient-checkpoint recompute.
+    chunks = tbptt_cache.plan_tbptt_chunks(
+        seq_t,
+        chunk_len=int(chunk_len),
+        prefix_no_grad_len=eff_prefix,
+        indexer_compress_ratio=1,
+    )
+    total_grad_masked = sum(
+        int(gm[c["start"] : c["end"]].bool().sum().item()) for c in chunks if c["requires_grad"]
+    )
+    if total_grad_masked <= 0:
+        raise ValueError("TBPTT backward chunks have 0 masked tokens")
+
+    emb = student.model.embed_tokens
+    past_kv = None
+    snapshot = None
+    total_loss_num = total_kl_num = 0.0
+    total_cnt = 0
+    for ch in chunks:
+        s, e = int(ch["start"]), int(ch["end"])
+        c_ids = ids[s:e]
+        x = F.embedding(c_ids.to(emb.weight.device), emb.weight)
+        x = x.to(device=device, dtype=torch.float16).unsqueeze(0)
+        cache_pos = torch.arange(s, e, dtype=torch.long, device=device)
+        if not ch["requires_grad"]:
+            was_training = student.training
+            student.eval()
+            try:
+                with torch.no_grad():
+                    out = student.model(
+                        inputs_embeds=x,
+                        past_key_values=past_kv,
+                        cache_position=cache_pos,
+                        use_cache=True,
+                    )
+                    past_kv = getattr(out, "past_key_values", None)
+                    if past_kv is not None:
+                        fp32_state.cast_recurrent_to_fp32(past_kv)
+                        snapshot = tbptt_cache.snapshot_from_hf_cache(
+                            past_kv,
+                            past_len=e,
+                            indexer_compress_ratio=1,
+                        )
+            finally:
+                student.train(was_training)
+            del x, out
+            continue
+
+        c_gm = gm[s:e]
+        c_cnt = int(c_gm.bool().sum().item())
+        if c_cnt == 0:
+            was_training = student.training
+            student.eval()
+            try:
+                with torch.no_grad():
+                    out = student.model(
+                        inputs_embeds=x,
+                        past_key_values=past_kv,
+                        cache_position=cache_pos,
+                        use_cache=True,
+                    )
+                    past_kv = getattr(out, "past_key_values", None)
+                    if past_kv is not None:
+                        fp32_state.cast_recurrent_to_fp32(past_kv)
+                        snapshot = tbptt_cache.snapshot_from_hf_cache(
+                            past_kv,
+                            past_len=e,
+                            indexer_compress_ratio=1,
+                        )
+            finally:
+                student.train(was_training)
+            del x, out
+            continue
+
+        # Free mutable HF prefix cache before the final backward chunk (reduces peak VRAM ~0.9 GB).
+        if e >= seq_t and past_kv is not None:
+            past_kv = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        # Pass detached snapshot-cloned cache into backward chunk (non-mutating wrt prefix).
+        chunk_cache = None
+        if snapshot is not None:
+            chunk_cache = tbptt_cache.SnapshotHybridCache(
+                snapshot.clone_detached(),
+                chunk_len=e - s,
+                enforce_qsa_alignment=False,
+            )
+        with tbptt_cache.allow_snapshot_cache_with_checkpointing(student):
+            out = student.model(
+                inputs_embeds=x,
+                past_key_values=chunk_cache,
+                cache_position=cache_pos,
+                use_cache=False,
+            )
+        hidden = out.last_hidden_state[0]
+        if chunk_cache is not None:
+            chunk_cache.assert_snapshot_unchanged()
+        m_ch: dict = {}
+        loss = chunked_lm_head_dynamic_kl(
+            hidden,
+            lm_head.unit_layer,
+            lm_head.svh,
+            idx[s:e].to(device),
+            logp[s:e].to(device),
+            tail[s:e].to(device),
+            c_gm.to(device),
+            chunk_size=lm_head_chunk,
+            student_topk=student_topk,
+            loss_scale=loss_scale,
+            metrics=m_ch,
+            suh_mult=lm_head.suh_mult,
+            valid_vocab=valid_vocab,
+            total_masked_tokens=total_grad_masked,
+        )
+        loss.backward()
+        total_loss_num += float(m_ch["loss_mean"]) * int(m_ch["count"])
+        total_kl_num += float(m_ch["kl_mean"]) * int(m_ch["count"])
+        total_cnt += int(m_ch["count"])
+        del x, out, hidden, loss
+        # If more chunks follow, advance detached boundary state in no_grad without grad graph.
+        if e < seq_t:
+            was_training = student.training
+            student.eval()
+            try:
+                with torch.no_grad():
+                    x_ng = F.embedding(c_ids.to(emb.weight.device), emb.weight)
+                    x_ng = x_ng.to(device=device, dtype=torch.float16).unsqueeze(0)
+                    out_ng = student.model(
+                        inputs_embeds=x_ng,
+                        past_key_values=past_kv,
+                        cache_position=cache_pos,
+                        use_cache=True,
+                    )
+                    past_kv = getattr(out_ng, "past_key_values", None)
+                    if past_kv is not None:
+                        fp32_state.cast_recurrent_to_fp32(past_kv)
+                        snapshot = tbptt_cache.snapshot_from_hf_cache(
+                            past_kv,
+                            past_len=e,
+                            indexer_compress_ratio=1,
+                        )
+            finally:
+                student.train(was_training)
+            del x_ng, out_ng
+
+    return {
+        "loss_mean": total_loss_num / max(total_cnt, 1),
+        "kl_mean": total_kl_num / max(total_cnt, 1),
+        "count": total_cnt,
+    }
+
+
 def train_student_27b(
     student,
     exl3_modules,
@@ -1179,7 +1468,10 @@ def train_student_27b(
     device: str = "cuda:0",
     valid_vocab: int | None = None,
 ) -> tuple[list, dict, list[int]]:
+    from . import tbptt_cache
+
     lm_head = exl3_modules["lm_head"]
+    train_segs = filter_nonzero_mask_segments(train_segs, int(cfg.seq_cap))
     has_rollouts = any(str(s.get("domain", "")).startswith("rollout_") for s in train_segs)
     if has_rollouts:
         weights = {
@@ -1202,6 +1494,11 @@ def train_student_27b(
         p for p in student.parameters() if p.requires_grad and not any(p is q for q in svh_params)
     ]
     opt = make_optimizer(svh_params, norm_params, cfg)
+    dense_anchors = (
+        [p.detach().float().cpu().clone() for p in svh_params]
+        if float(cfg.dense_anchor_l2) > 0.0
+        else []
+    )
     student.train()
     history = []
     mid_evals = {}
@@ -1217,41 +1514,48 @@ def train_student_27b(
         for g in opt.param_groups:
             base = cfg.lr_svh if g.get("name") == "svh" else cfg.lr_norm
             g["lr"] = cosine_lr(step, steps, base, cfg.warmup_frac)
+        if cfg.enable_tbptt:
+            sched = tbptt_cache.phase_schedule_for_step(
+                step,
+                int(steps),
+                phase_a_steps=int(cfg.tbptt_phase_a_steps),
+                phase_a_seq=min(2048, int(cfg.seq_cap)),
+                phase_b_chunk=int(cfg.chunk_len),
+                phase_b_seq=int(cfg.seq_cap),
+                long_prefix_len=int(cfg.tbptt_long_prefix_len),
+                long_backward_len=int(cfg.chunk_len),
+                long_prefix_every=int(cfg.tbptt_long_prefix_every),
+            )
+            step_cap = min(int(cfg.seq_cap), int(sched["seq_len"]))
+            step_chunk = int(sched["chunk_len"])
+            step_prefix = int(sched["prefix_no_grad_len"])
+        else:
+            step_cap = int(cfg.seq_cap)
+            step_chunk = int(cfg.chunk_len)
+            step_prefix = 0
         step_loss = step_kl = 0.0
         step_cnt = 0
         for _ in range(int(cfg.grad_accum)):
             seg = sampler.next()
-            ids, idx, logp, tail = seg["input_ids"], seg["idx"], seg["logp"], seg["tail"]
-            gm = seg["gen_mask"]
-            cap = int(cfg.seq_cap)
-            if ids.numel() > cap:
-                ids, idx, logp, tail = ids[:cap], idx[:cap], logp[:cap], tail[:cap]
-                gm = gm[:cap].clone()
-                gm[-1] = False
-            ids = ids.to(device)
-            hidden = hidden_from_ids(student, ids, device=device)
-            metrics = {}
-            loss = chunked_lm_head_dynamic_kl(
-                hidden,
-                lm_head.unit_layer,
-                lm_head.svh,
-                idx.to(device),
-                logp.to(device),
-                tail.to(device),
-                gm.to(device),
-                chunk_size=cfg.lm_head_chunk,
+            metrics = _train_segment_27b(
+                student,
+                lm_head,
+                seg,
+                cap=step_cap,
+                chunk_len=step_chunk,
+                prefix_no_grad_len=step_prefix,
+                lm_head_chunk=cfg.lm_head_chunk,
                 student_topk=cfg.student_topk,
                 loss_scale=1.0 / cfg.grad_accum,
-                metrics=metrics,
-                suh_mult=lm_head.suh_mult,
+                device=device,
                 valid_vocab=valid_vocab,
             )
-            loss.backward()
             step_loss += metrics["loss_mean"]
             step_kl += metrics["kl_mean"]
             step_cnt += metrics["count"]
-            del hidden, loss
         mean_step_loss = step_loss / cfg.grad_accum
+        if dense_anchors:
+            apply_dense_anchor_l2(svh_params, dense_anchors, float(cfg.dense_anchor_l2))
         if (
             valid_vocab is not None
             and lm_head.svh.grad is not None
@@ -1424,11 +1728,14 @@ def run_recovery(args) -> dict:
     cfg = RecoverConfig(
         lr_svh=args.lr_svh,
         lr_norm=args.lr_norm,
+        dense_anchor_l2=float(getattr(args, "dense_anchor_l2", 0.0)),
         grad_accum=args.grad_accum,
         lm_head_chunk=args.lm_head_chunk,
-        student_topk=args.teacher_topk,
+        student_topk=int(getattr(args, "student_topk", None) or args.teacher_topk),
         teacher_topk=args.teacher_topk,
         seq_cap=args.seq_len,
+        chunk_len=int(getattr(args, "chunk_len", 4096)),
+        enable_tbptt=bool(getattr(args, "enable_tbptt", False)),
         warmup_frac=args.warmup_frac,
         grad_clip=args.grad_clip,
         alpha_fallback=tuple(args.alpha_fallback),
@@ -1713,7 +2020,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--warmup-frac", type=float, default=float(rec_prior.get("warmup_frac", 0.08)))
     ap.add_argument("--grad-clip", type=float, default=float(rec_prior.get("grad_clip", 0.5)))
     ap.add_argument("--seq-len", type=int, default=int(rec_prior.get("seq_cap", 4096)))
-    ap.add_argument("--teacher-topk", type=int, default=int(rec_prior.get("student_topk", 64)))
+    ap.add_argument("--chunk-len", type=int, default=int(rec_prior.get("chunk_len", 4096)))
+    ap.add_argument("--enable-tbptt", action="store_true", default=False)
+    ap.add_argument("--dense-anchor-l2", type=float, default=0.0)
+    ap.add_argument("--teacher-topk", type=int, default=int(rec_prior.get("teacher_topk", 64)))
+    ap.add_argument("--student-topk", type=int, default=int(rec_prior.get("student_topk", 16)))
     ap.add_argument("--lm-head-chunk", type=int, default=int(rec_prior.get("lm_head_chunk", 256)))
     ap.add_argument("--mid-steps", default="48")
     ap.add_argument("--mid-eval-steps", default="48")
