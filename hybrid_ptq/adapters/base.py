@@ -72,6 +72,17 @@ class TensorInfo:
         return int(self.params) * (4 if self.fp32_guard else 2)
 
 
+@dataclass(frozen=True)
+class SuperTensorGroup:
+    """Atomic bitrate-coupled group of trunk linears inside a single DP layer."""
+
+    group_id: str
+    members: tuple[str, ...]
+    role: str
+    layer: int | None
+    tie_reason: str
+
+
 @dataclass
 class ModelSpec:
     family: str
@@ -118,6 +129,7 @@ class FamilyAdapter:
     family = "base"
     prior_filename = ""
     n_layers: int = 0
+    default_uniform_per_layer_roles: tuple[str, ...] = ()
 
     def normalize_key(self, key: str) -> str:
         raise NotImplementedError
@@ -211,6 +223,194 @@ class FamilyAdapter:
             "gdn_recurrent_dtype": "fp32",
             "attention_kv_quant_bits": [4, 8],
         }
+
+    def super_tensor_groups(
+        self, spec: ModelSpec, prior: dict | None = None
+    ) -> list[SuperTensorGroup]:
+        """Group trunk linears into atomic bitrate-coupled SuperTensorGroups.
+
+        Coupling rules:
+        - Roles in ``prior["uniform_per_layer_roles"]`` (default:
+          ``self.default_uniform_per_layer_roles``) become homogeneous per-layer groups.
+          For ``moe_expert``, all ``gate_proj`` + ``up_proj`` share ``K_gu`` (or ``K_up``
+          on gateless relu2 MoEs) and all ``down_proj`` share ``K_down``.
+        - ``moe_shared`` couples ``gate_proj == up_proj`` per layer.
+        - Attention ``self_attn.k_proj`` + ``self_attn.v_proj`` are tied per layer.
+        - PLE ``ple.key_proj`` + ``ple.value_proj`` are tied per layer.
+        - Dense MLP ``mlp.gate_proj`` + ``mlp.up_proj`` tying is opt-in via
+          ``prior.get("tie_dense_mlp_gate_up", False)``.
+        """
+        if prior is not None and prior.get("uniform_per_layer_roles") is not None:
+            uniform_roles = {str(r) for r in prior["uniform_per_layer_roles"]}
+        else:
+            uniform_roles = set(self.default_uniform_per_layer_roles)
+        tie_dense_mlp = bool(prior.get("tie_dense_mlp_gate_up", False)) if prior else False
+
+        by_layer: dict[int | None, list[TensorInfo]] = {}
+        for t in spec.trunk():
+            by_layer.setdefault(t.layer, []).append(t)
+
+        layer_order = sorted(
+            by_layer.keys(),
+            key=lambda li: (li is None, -1 if li is None else int(li)),
+        )
+        groups: list[SuperTensorGroup] = []
+        for li in layer_order:
+            ltag = "none" if li is None else str(int(li))
+            buckets: dict[tuple, dict] = {}
+            for t in by_layer[li]:
+                name = t.name
+                role = t.role
+                if role in uniform_roles:
+                    if role == "moe_expert":
+                        if name.endswith((".gate_proj", ".up_proj")):
+                            bkey = ("moe_expert_gu", li)
+                            rec = buckets.setdefault(
+                                bkey,
+                                {
+                                    "group_id": f"layer_{ltag}.moe_expert.gate_up",
+                                    "role": role,
+                                    "layer": li,
+                                    "tie_reason": "moe_uniform_gate_up",
+                                    "members": [],
+                                    "has_gate": False,
+                                },
+                            )
+                            if name.endswith(".gate_proj"):
+                                rec["has_gate"] = True
+                            rec["members"].append(name)
+                        elif name.endswith(".down_proj"):
+                            bkey = ("moe_expert_down", li)
+                            rec = buckets.setdefault(
+                                bkey,
+                                {
+                                    "group_id": f"layer_{ltag}.moe_expert.down",
+                                    "role": role,
+                                    "layer": li,
+                                    "tie_reason": "moe_uniform_down",
+                                    "members": [],
+                                },
+                            )
+                            rec["members"].append(name)
+                        else:
+                            suf = name.rsplit(".", 1)[-1]
+                            bkey = ("uniform_other", li, role, suf)
+                            rec = buckets.setdefault(
+                                bkey,
+                                {
+                                    "group_id": f"layer_{ltag}.{role}.{suf}",
+                                    "role": role,
+                                    "layer": li,
+                                    "tie_reason": f"uniform_{role}",
+                                    "members": [],
+                                },
+                            )
+                            rec["members"].append(name)
+                    else:
+                        suf = name.rsplit(".", 1)[-1]
+                        bkey = ("uniform_role", li, role, suf)
+                        rec = buckets.setdefault(
+                            bkey,
+                            {
+                                "group_id": f"layer_{ltag}.{role}.{suf}",
+                                "role": role,
+                                "layer": li,
+                                "tie_reason": f"uniform_{role}",
+                                "members": [],
+                            },
+                        )
+                        rec["members"].append(name)
+                elif role == "moe_shared" and name.endswith((".gate_proj", ".up_proj")):
+                    stem = name.rsplit(".", 1)[0]
+                    bkey = ("moe_shared_gu", li, stem)
+                    rec = buckets.setdefault(
+                        bkey,
+                        {
+                            "group_id": f"layer_{ltag}.moe_shared.gate_up",
+                            "role": role,
+                            "layer": li,
+                            "tie_reason": "moe_shared_gate_up",
+                            "members": [],
+                        },
+                    )
+                    rec["members"].append(name)
+                elif role == "attn_kv" and name.endswith(
+                    (".self_attn.k_proj", ".self_attn.v_proj")
+                ):
+                    stem = name.rsplit(".", 1)[0]
+                    bkey = ("attn_kv", li, stem)
+                    rec = buckets.setdefault(
+                        bkey,
+                        {
+                            "group_id": f"layer_{ltag}.attn_kv",
+                            "role": role,
+                            "layer": li,
+                            "tie_reason": "attn_kv_pair",
+                            "members": [],
+                        },
+                    )
+                    rec["members"].append(name)
+                elif role == "ple_proj" and name.endswith((".ple.key_proj", ".ple.value_proj")):
+                    stem = name.rsplit(".", 1)[0]
+                    bkey = ("ple_kv", li, stem)
+                    rec = buckets.setdefault(
+                        bkey,
+                        {
+                            "group_id": f"layer_{ltag}.ple_kv",
+                            "role": role,
+                            "layer": li,
+                            "tie_reason": "ple_kv_pair",
+                            "members": [],
+                        },
+                    )
+                    rec["members"].append(name)
+                elif (
+                    tie_dense_mlp
+                    and role == "mlp_up_gate"
+                    and name.endswith((".mlp.gate_proj", ".mlp.up_proj"))
+                ):
+                    stem = name.rsplit(".", 1)[0]
+                    bkey = ("dense_mlp_gu", li, stem)
+                    rec = buckets.setdefault(
+                        bkey,
+                        {
+                            "group_id": f"layer_{ltag}.mlp.gate_up",
+                            "role": role,
+                            "layer": li,
+                            "tie_reason": "dense_mlp_gate_up",
+                            "members": [],
+                        },
+                    )
+                    rec["members"].append(name)
+                else:
+                    bkey = ("singleton", li, name)
+                    buckets[bkey] = {
+                        "group_id": name,
+                        "role": role,
+                        "layer": li,
+                        "tie_reason": "singleton",
+                        "members": [name],
+                    }
+
+            layer_groups: list[SuperTensorGroup] = []
+            for rec in buckets.values():
+                gid = rec["group_id"]
+                reason = rec["tie_reason"]
+                if reason == "moe_uniform_gate_up" and not rec.get("has_gate", False):
+                    gid = f"layer_{ltag}.moe_expert.up"
+                    reason = "moe_uniform_up"
+                layer_groups.append(
+                    SuperTensorGroup(
+                        group_id=gid,
+                        members=tuple(sorted(rec["members"])),
+                        role=rec["role"],
+                        layer=rec["layer"],
+                        tie_reason=reason,
+                    )
+                )
+            layer_groups.sort(key=lambda g: g.group_id)
+            groups.extend(layer_groups)
+        return groups
 
 
 _ADAPTERS: dict[str, FamilyAdapter] = {}

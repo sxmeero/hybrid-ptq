@@ -131,11 +131,11 @@ jobs:
               assert pred <= cap + 1e-4, f"Qwen3 27B overshoot: {pred} > {cap}"
               print(f"Qwen3.8-27B cap={cap:.2f} GB -> pred={pred:.4f} GB (ok)")
 
-          # Qwen4-35B-A3B dry-runs across 11.8, 12, 16, 24 GB resident caps (+ #502 gate==up lock)
+          # Qwen4-35B-A3B dry-runs across 8.8, 11.8, 12, 16, 24 GB caps (+ #502 & SuperTensor 0/40 mixed)
           q4_adapter = get_adapter(name="qwen4_moe")
           q4_spec = build_qwen4_35b_spec()
           q4_prior = load_prior(priors_dir / "qwen4_moe.json")
-          for cap in (11.8, 12.0, 16.0, 24.0):
+          for cap in (8.8, 11.8, 12.0, 16.0, 24.0):
               res = compile_allocation(q4_spec, q4_prior, resident_budget_gb=cap, adapter=q4_adapter)
               pred = res["allocation"]["predicted_resident_gb"]
               assert pred <= cap + 1e-4, f"Qwen4 35B overshoot: {pred} > {cap}"
@@ -146,7 +146,9 @@ jobs:
                   and ch.get(k[:-len(".gate_proj")] + ".up_proj") != v
               ]
               assert not mismatches, f"Qwen4 #502 gate!=up mismatches: {mismatches[:5]}"
-              print(f"Qwen4-35B-A3B cap={cap:.2f} GB -> pred={pred:.4f} GB (ok, 0 gate!=up)")
+              st = res["allocation"].get("super_tensor_summary", {})
+              assert st.get("mixed_moe_layers", 1) == 0, f"Qwen4 mixed MoE layers: {st}"
+              print(f"Qwen4-35B-A3B cap={cap:.2f} GB -> pred={pred:.4f} GB (ok, 0 gate!=up, 0/40 mixed)")
           PY
       - name: Verify non-editable wheel install and packaged priors
         run: |
@@ -174,6 +176,7 @@ jobs:
           for cmd in compile calibrate convert recover export eval; do
             /tmp/wheel-check-venv/bin/hybrid-ptq "$cmd" --help
           done
+          /tmp/wheel-check-venv/bin/python -m hybrid_ptq.core.hout_diag --dry-run > /dev/null
           /tmp/wheel-check-venv/bin/hybrid-ptq compile --geometry-27b --resident-budget-gb 8.44 \
             --out-recipe /tmp/wheel_recipe.yaml --out-json /tmp/wheel_alloc.json
           REPO_ROOT="$REPO_ROOT" /tmp/wheel-check-venv/bin/python - <<'PY'
