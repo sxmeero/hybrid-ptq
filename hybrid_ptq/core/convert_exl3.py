@@ -47,17 +47,20 @@ def check_exllamav3_api(expected: str = EXPECTED_EXLLAMAV3) -> dict:
         raise RuntimeError("exllamav3 not importable")
     git_describe = None
     try:
+        import shutil
         import subprocess
 
         import exllamav3
 
-        src_dir = Path(exllamav3.__file__).resolve().parents[1]
-        git_describe = subprocess.check_output(
-            ["git", "-C", str(src_dir), "describe", "--tags", "--always"],
-            text=True,
-        ).strip()
-    except Exception:
-        pass
+        git_exe = shutil.which("git")
+        if git_exe:
+            src_dir = Path(exllamav3.__file__).resolve().parents[1]
+            git_describe = subprocess.check_output(  # noqa: S603
+                [git_exe, "-C", str(src_dir), "describe", "--tags", "--always"],
+                text=True,
+            ).strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        git_describe = None
     from exllamav3.conversion import convert_model as cm
     from exllamav3.conversion.allocation import create_q_strategy, create_q_strategy_from_recipe
     from exllamav3.modules import Linear
@@ -87,8 +90,9 @@ def check_exllamav3_api(expected: str = EXPECTED_EXLLAMAV3) -> dict:
             found = fl in help_txt
             flags[fl] = found
             stage1_flags[fl] = found
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, ValueError):
+        flags = {}
+        stage1_flags = {}
     info = {
         "version": version,
         "expected": expected,

@@ -66,8 +66,8 @@ def check_qwen4_mtp_snapshot(hf_dir: str | Path) -> dict:
                     detected_commit = val.strip()
                     source = f"config.json:{k}"
                     break
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError):
+            detected_commit = None
 
     if detected_commit is None:
         head_file = d / ".git" / "HEAD"
@@ -83,8 +83,8 @@ def check_qwen4_mtp_snapshot(hf_dir: str | Path) -> dict:
                 elif head_txt:
                     detected_commit = head_txt
                     source = ".git/HEAD"
-            except Exception:
-                pass
+            except OSError:
+                detected_commit = None
 
     if detected_commit is None:
         # Check HF cache layout: .../snapshots/<commit>
@@ -98,8 +98,8 @@ def check_qwen4_mtp_snapshot(hf_dir: str | Path) -> dict:
             try:
                 detected_commit = (d / "refs" / "main").read_text(encoding="utf-8").strip()
                 source = "refs/main"
-            except Exception:
-                pass
+            except OSError:
+                detected_commit = None
 
     matches: bool | None = None
     if detected_commit:
@@ -189,21 +189,18 @@ def validate_qwen4_convert_args(
 
 
 def _expected_ngram_prefix_from_config(hf_dir: str | Path) -> str:
-    """Derive 0-indexed PLE n-gram prefix from config.json (ple_layer_ids[0] - 1)."""
-    default_idx = 1
+    """Derive 0-indexed PLE n-gram prefix via Qwen4MoeAdapter.ple_ngram_prefix."""
+    from ..adapters.qwen4_moe import Qwen4MoeAdapter
+
+    adapter = Qwen4MoeAdapter()
     cfg_path = Path(hf_dir) / "config.json"
     if cfg_path.is_file():
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-            tc = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
-            ple_ids = tc.get("ple_layer_ids") if isinstance(tc, dict) else None
-            if isinstance(ple_ids, list) and ple_ids:
-                idx = int(ple_ids[0]) - 1
-                if idx >= 0:
-                    default_idx = idx
-        except Exception:
-            pass
-    return f"model.language_model.layers.{default_idx}.ple.ple_embedding.ngram_embedding"
+            return adapter.ple_ngram_prefix(raw if isinstance(raw, dict) else None)
+        except (OSError, ValueError, TypeError):
+            return adapter.ple_ngram_prefix(None)
+    return adapter.ple_ngram_prefix(None)
 
 
 def _ngram_file_ok(path: Path, expected_prefix: str, expected_bits: int = 8) -> bool:
@@ -236,7 +233,7 @@ def _ngram_file_ok(path: Path, expected_prefix: str, expected_bits: int = 8) -> 
         return (f"{expected_prefix}.trellis" in keys) or (
             f"{expected_prefix}.shard_0.trellis" in keys
         )
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError, struct.error):
         return False
 
 
@@ -942,7 +939,7 @@ def convert_qwen4(
         eff_cal_rows = cal_rows
         eff_cal_cols = cal_cols
         if (eff_cal_rows is None or eff_cal_cols is None) and cal_data and Path(cal_data).is_file():
-            try:
+            with contextlib.suppress(ImportError, OSError, ValueError, RuntimeError):
                 from safetensors import safe_open
 
                 with safe_open(str(cal_data), framework="pt", device="cpu") as sf:
@@ -954,8 +951,6 @@ def convert_qwen4(
                                 eff_cal_rows = int(shp[0])
                             if eff_cal_cols is None:
                                 eff_cal_cols = int(shp[1])
-            except Exception:
-                pass
         argv = build_convert_qwen4_argv(
             hf_dir,
             out_dir,

@@ -28,12 +28,15 @@ def read_safetensors_shapes(model_dir: str | Path) -> dict[str, tuple[int, ...]]
         shard_names = sorted({str(v) for v in wmap.values()})
         files: list[Path] = []
         for sname in shard_names:
-            sp = (model_dir / sname).resolve()
-            if not sp.is_relative_to(root_resolved):
+            sp_rel = Path(sname)
+            if not sname or sp_rel.is_absolute() or ".." in sp_rel.parts or "\\" in sname:
                 raise ValueError(f"safetensors index shard path escapes model_dir: {sname!r}")
-            if not sp.is_file():
-                raise FileNotFoundError(f"indexed safetensors shard missing: {sp}")
-            files.append(sp)
+            raw_sp = model_dir / sp_rel
+            if not raw_sp.parent.resolve().is_relative_to(root_resolved):
+                raise ValueError(f"safetensors index shard path escapes model_dir: {sname!r}")
+            if not raw_sp.is_file():
+                raise FileNotFoundError(f"indexed safetensors shard missing: {raw_sp}")
+            files.append(raw_sp)
     else:
         files = sorted(model_dir.glob("*.safetensors"))
     out: dict[str, tuple[int, ...]] = {}
@@ -45,7 +48,7 @@ def read_safetensors_shapes(model_dir: str | Path) -> dict[str, tuple[int, ...]]
             for k in sf.keys():
                 try:
                     shape = tuple(sf.get_slice(k).get_shape())
-                except Exception:
+                except (AttributeError, RuntimeError, ValueError):
                     shape = tuple(sf.get_tensor(k).shape)
                 if k in out and out[k] != shape:
                     raise ValueError(

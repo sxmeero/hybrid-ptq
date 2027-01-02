@@ -504,25 +504,29 @@ def verify_stock_load(
 
 def get_exllamav3_version() -> str | None:
     try:
-        from importlib.metadata import version
+        from importlib.metadata import PackageNotFoundError, version
 
         return version("exllamav3")
-    except Exception:
+    except (ImportError, PackageNotFoundError):
         try:
+            import shutil
+            import subprocess
+
             import exllamav3
             from exllamav3 import version as vmod
 
             ver = getattr(vmod, "__version__", None) or getattr(exllamav3, "__version__", None)
             if ver:
                 return str(ver)
-            import subprocess
-
+            git_exe = shutil.which("git")
+            if not git_exe:
+                return None
             src_dir = Path(exllamav3.__file__).resolve().parents[1]
-            return subprocess.check_output(
-                ["git", "-C", str(src_dir), "describe", "--tags", "--always"],
+            return subprocess.check_output(  # noqa: S603
+                [git_exe, "-C", str(src_dir), "describe", "--tags", "--always"],
                 text=True,
             ).strip()
-        except Exception:
+        except (ImportError, OSError, subprocess.SubprocessError, AttributeError, ValueError):
             return None
 
 

@@ -71,14 +71,12 @@ def set_deterministic(
         torch.backends.cudnn.deterministic = bool(cudnn_deterministic)
         torch.backends.cudnn.benchmark = not bool(cudnn_deterministic)
         torch.backends.cudnn.allow_tf32 = bool(allow_tf32)
-    try:
+    import contextlib
+
+    with contextlib.suppress(AttributeError, RuntimeError):
         torch.backends.cuda.matmul.allow_tf32 = bool(allow_tf32)
-    except Exception:
-        pass
-    try:
+    with contextlib.suppress(AttributeError, RuntimeError):
         torch.use_deterministic_algorithms(True, warn_only=True)
-    except Exception:
-        pass
     return {
         "seed": int(seed),
         "cudnn_deterministic": bool(cudnn_deterministic),
@@ -517,23 +515,21 @@ def run_role_swap_probe(args) -> dict:
                 keys.append(key)
                 restores.append(_requantize_to(m, args.swap_bits, config, exl3_cfg, quant_args_fn))
             try:
+                import contextlib
+
                 # invalidate any reconstructed weight cache
                 for m in mods:
                     if hasattr(m.inner, "cache_weight"):
-                        try:
+                        with contextlib.suppress(AttributeError, RuntimeError):
                             m.inner.cache_weight(False)
-                        except Exception:
-                            pass
                 ev = score_now()
             finally:
                 for r in restores:
                     r()
                 for m in mods:
                     if hasattr(m.inner, "cache_weight"):
-                        try:
+                        with contextlib.suppress(AttributeError, RuntimeError):
                             m.inner.cache_weight(False)
-                        except Exception:
-                            pass
                 torch.cuda.empty_cache()
             delta = float(ev["mean"] - base["mean"])
             rec = {
