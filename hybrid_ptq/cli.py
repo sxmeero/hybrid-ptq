@@ -1,4 +1,8 @@
-"""Single CLI entry point: compile / calibrate / convert / recover / export / eval.
+"""Single CLI entry point for the unified hybrid-ptq workflow.
+
+Commands:
+  compile, calibrate, convert, recover, export, eval,
+  inspect-hf, build-calib, verify-docs, qa
 
 Examples (GPU host):
   python -m hybrid_ptq.cli compile --model-dir ./models/qwen3_27b --proxy-log p1_convert.log \
@@ -9,13 +13,16 @@ Examples (GPU host):
   python -m hybrid_ptq.cli convert --check-api
   python -m hybrid_ptq.cli convert --hf-dir $HF_27B --recipe recipe.yaml --bits 2.43 \
       --work-dir ./work_p4 --out-dir ./models/exl3_27b_2.5_p4 --resident-cap-gb 8.44
+  python -m hybrid_ptq.cli convert --family qwen4_moe capture-hessians ...
   python -m hybrid_ptq.cli recover --hf-dir $HF_27B --exl3-dir ./models/exl3_27b_2.5_p4 \
       --calib-train ... --calib-eval ... --rollout-targets ... --work-dir ./p4_work \
       --out-dir ./models/exl3_27b_2.5_p4_onq --lr-svh 2.5e-4 --steps 80
+  python -m hybrid_ptq.cli recover --family qwen4_moe [--stage onq|reference|targets] ...
   python -m hybrid_ptq.cli eval --model-dir ./models/exl3_27b_2.5_p4_onq \
       --tasks ppl,micro,cap50,kld256,kld574,speed --out p4_eval.json
   python -m hybrid_ptq.cli export --model-dir ./models/exl3_27b_2.5_p4_onq --verify \
       --resident-cap-gb 8.44 --out accounting.json
+  python -m hybrid_ptq.cli verify-docs --repo-root .
 """
 
 from __future__ import annotations
@@ -26,15 +33,45 @@ import sys
 HELP = """usage: python -m hybrid_ptq.cli <command> [options]
 
 commands:
-  compile    global VRAM DP bit allocation -> EXL3 recipe
-  calibrate  calibrate lock [--seed N] | calibrate role-swap [options] | calibrate fit-prior [options]
-  convert    streamed stock EXL3 conversion (ExLlamaV3 >= v1.7.6); --check-api
-  recover    stabilized frozen-trellis OnQ-Scale recovery + accept gate
-  export     stock EXL3 export / accounting / load verification
-  eval       unified eval suite (ppl,micro,cap50,kld256,kld574,kldheld,speed,parity)
+  compile      global VRAM DP bit allocation -> EXL3 recipe
+  calibrate    calibrate lock [--seed N] | calibrate role-swap [options] | calibrate fit-prior [options]
+  convert      streamed stock EXL3 conversion (ExLlamaV3 >= v1.7.6); --family qwen4_moe routes to qwen4_pipeline
+  recover      stabilized frozen-trellis OnQ-Scale recovery; --family qwen4_moe [--stage onq|reference|targets]
+  export       stock EXL3 export / accounting / load verification
+  eval         unified eval suite (ppl,micro,cap50,kld256,kld574,kldheld,speed,parity)
+  inspect-hf   read-only Hugging Face checkpoint preflight inspection
+  build-calib  build calibration / evaluation datasets
+  verify-docs  verify docs Python snippets, 5-way version sync, and release manifest
+  qa           run automated QA suite
 
 Run `<command> --help` for command-specific options.
 """
+
+
+def _extract_flag(argv: list[str], flag: str) -> tuple[str | None, list[str]]:
+    """Extract ``--flag value`` or ``--flag=value`` before ``--`` without touching other args."""
+    value: str | None = None
+    rest: list[str] = []
+    prefix = f"{flag}="
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            rest.extend(argv[i:])
+            break
+        if tok == flag:
+            if i + 1 >= len(argv):
+                raise ValueError(f"{flag} requires a value")
+            value = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith(prefix):
+            value = tok[len(prefix) :]
+            i += 1
+            continue
+        rest.append(tok)
+        i += 1
+    return value, rest
 
 
 def cmd_compile(argv: list[str]) -> int:
@@ -44,12 +81,52 @@ def cmd_compile(argv: list[str]) -> int:
 
 
 def cmd_convert(argv: list[str]) -> int:
+    family, rest = _extract_flag(argv, "--family")
+    if family == "qwen4_moe":
+        from .core import qwen4_pipeline
+
+        return qwen4_pipeline.main(rest)
+    if family is not None:
+        raise ValueError(
+            f"unsupported convert --family {family!r} (omit for standard or pass 'qwen4_moe')"
+        )
+    if argv and argv[0] in ("-h", "--help"):
+        print(
+            "note: pass `--family qwen4_moe <subcommand> ...` to route to hybrid_ptq.core.qwen4_pipeline.\n"
+        )
     from .core import convert_exl3
 
     return convert_exl3.main(argv)
 
 
 def cmd_recover(argv: list[str]) -> int:
+    family, rest = _extract_flag(argv, "--family")
+    if family == "qwen4_moe":
+        stage, stage_rest = _extract_flag(rest, "--stage")
+        if stage is None or stage == "onq":
+            from .core import qwen4_onq
+
+            return qwen4_onq.main(stage_rest)
+        if stage == "reference":
+            from .core import qwen4_reference
+
+            return qwen4_reference.main(stage_rest)
+        if stage == "targets":
+            from .core import qwen4_targets
+
+            return qwen4_targets.main(stage_rest)
+        raise ValueError(
+            f"unknown qwen4_moe recover --stage {stage!r} (expected 'onq', 'reference', or 'targets')"
+        )
+    if family is not None:
+        raise ValueError(
+            f"unsupported recover --family {family!r} (omit for standard or pass 'qwen4_moe')"
+        )
+    if argv and argv[0] in ("-h", "--help"):
+        print(
+            "note: pass `--family qwen4_moe [--stage onq|reference|targets] ...` "
+            "to route to qwen4_onq / qwen4_reference / qwen4_targets.\n"
+        )
     from .core import onq_trainer
 
     return onq_trainer.main(argv)
@@ -65,6 +142,30 @@ def cmd_export(argv: list[str]) -> int:
     from .core import export_stock
 
     return export_stock.main(argv)
+
+
+def cmd_inspect_hf(argv: list[str]) -> int:
+    from .core import preflight
+
+    return preflight.main(argv)
+
+
+def cmd_build_calib(argv: list[str]) -> int:
+    from .core import calib_builder
+
+    return calib_builder.main(argv)
+
+
+def cmd_verify_docs(argv: list[str]) -> int:
+    from .core import verify_docs
+
+    return verify_docs.main(argv)
+
+
+def cmd_qa(argv: list[str]) -> int:
+    from .qa import runner
+
+    return runner.main(argv)
 
 
 def cmd_calibrate(argv: list[str]) -> int:
@@ -166,6 +267,10 @@ COMMANDS = {
     "recover": cmd_recover,
     "export": cmd_export,
     "eval": cmd_eval,
+    "inspect-hf": cmd_inspect_hf,
+    "build-calib": cmd_build_calib,
+    "verify-docs": cmd_verify_docs,
+    "qa": cmd_qa,
 }
 
 

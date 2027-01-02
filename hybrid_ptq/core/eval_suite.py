@@ -145,7 +145,7 @@ def score_cap_item(item: dict, answer: str):
             ok = got is not None and abs(float(got) - float(item["expected"])) <= 1e-4 * max(
                 1.0, abs(float(item["expected"]))
             )
-        except Exception:
+        except (TypeError, ValueError):
             ok = False
         return ok, False
     cand = extract_python_candidate(answer)
@@ -451,8 +451,8 @@ def stop_token_ids(tokenizer) -> list[int]:
         enc = tokenizer.encode("<|im_end|>", encode_special_tokens=True)
         if enc.numel() == 1:
             ids.append(int(enc[0, 0].item()))
-    except Exception:
-        pass
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        ids = list(ids)
     return list(dict.fromkeys(ids))
 
 
@@ -482,7 +482,7 @@ def generate_one(
         try:
             enc = tokenizer.encode(ans, encode_special_tokens=True)
             out_tokens = int(enc.numel()) if hasattr(enc, "numel") else len(enc)
-        except Exception:
+        except (AttributeError, RuntimeError, TypeError, ValueError):
             out_tokens = len(ans.split())
     return ans, time.time() - t0, int(out_tokens or 0)
 
@@ -748,7 +748,7 @@ def _golden_valid_vocab(
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             vv = meta.get("valid_vocab")
             return int(vv) if vv is not None else None
-        except Exception:
+        except (OSError, ValueError, TypeError, AttributeError):
             return None
     return None
 

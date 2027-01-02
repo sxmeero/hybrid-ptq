@@ -309,6 +309,51 @@ class Qwen4MoeAdapter(FamilyAdapter):
             return tc[key]
         return _QWEN4_DEFAULTS[key]
 
+    def ple_layer_indices(self, config: dict | None = None) -> list[int]:
+        """Resolve 0-indexed PLE layer indices from HF 1-indexed ``ple_layer_ids``."""
+        raw_ids = None
+        if isinstance(config, dict):
+            if config.get("ple_layer_ids") is not None:
+                raw_ids = config.get("ple_layer_ids")
+            else:
+                for sub_key in ("text_config", "llm_config"):
+                    sub = config.get(sub_key)
+                    if isinstance(sub, dict) and sub.get("ple_layer_ids") is not None:
+                        raw_ids = sub.get("ple_layer_ids")
+                        break
+        if raw_ids is None:
+            raw_ids = _QWEN4_DEFAULTS["ple_layer_ids"]
+        if not isinstance(raw_ids, (list, tuple)) or len(raw_ids) == 0:
+            raise ValueError(
+                f"ple_layer_ids must be a non-empty list of 1-indexed ints, got {raw_ids!r}"
+            )
+        indices: list[int] = []
+        for entry in raw_ids:
+            if isinstance(entry, bool):
+                raise ValueError(f"invalid boolean entry in ple_layer_ids: {entry!r}")
+            if isinstance(entry, float) and not entry.is_integer():
+                raise ValueError(f"non-integer entry in ple_layer_ids: {entry!r}")
+            try:
+                one_idx = int(entry)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid entry in ple_layer_ids: {entry!r}") from exc
+            zero_idx = one_idx - 1
+            if zero_idx < 0:
+                raise ValueError(f"ple_layer_ids entries must be >= 1 (1-indexed), got {entry!r}")
+            indices.append(zero_idx)
+        return indices
+
+    def ple_layer_idx(self, config: dict | None = None) -> int:
+        """Resolve the primary 0-indexed PLE layer index (HF ``[2]`` -> checkpoint layer ``1``)."""
+        return self.ple_layer_indices(config)[0]
+
+    def ple_ngram_prefix(self, config: dict | None = None) -> str:
+        """Return the checkpoint prefix for the primary PLE n-gram embedding table."""
+        return (
+            f"model.language_model.layers.{self.ple_layer_idx(config)}"
+            ".ple.ple_embedding.ngram_embedding"
+        )
+
     def geometry_shapes(self, config: dict) -> dict[str, tuple[int, ...]]:
         if not isinstance(config, dict) or not config:
             raise ValueError(
@@ -395,9 +440,9 @@ class Qwen4MoeAdapter(FamilyAdapter):
             shapes[f"{prefix}.shared_expert.up_proj.weight"] = (shared_i, hidden)
             shapes[f"{prefix}.shared_expert.down_proj.weight"] = (hidden, shared_i)
 
-        ple_ids = [int(x) for x in (tc.get("ple_layer_ids") or g["ple_layer_ids"] or [])]
+        ple_indices = set(self.ple_layer_indices(tc))
         for li in range(n_layers):
-            if li + 1 in ple_ids:
+            if li in ple_indices:
                 p = f"{pref}.{li}.ple"
                 shapes[f"{p}.key_proj.weight"] = (hc_hidden, int(g["ple_embed_dim"]))
                 shapes[f"{p}.value_proj.weight"] = (hidden, int(g["ple_embed_dim"]))
