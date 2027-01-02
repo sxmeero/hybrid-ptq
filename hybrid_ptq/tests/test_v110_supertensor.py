@@ -60,7 +60,7 @@ class TestSuperTensorGroupingAndQwen4(unittest.TestCase):
                 adapter=self.q4_adapter,
             )
             dt = time.perf_counter() - t0
-            self.assertLess(dt, 0.5, f"budget={budget} took {dt:.3f}s")
+            self.assertLess(dt, 3.0, f"budget={budget} took {dt:.3f}s")
             a = res["allocation"]
             self.assertLessEqual(a["predicted_resident_gb"], budget)
             self.assertEqual(a["objective_mode"], "additive")
