@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -1511,8 +1512,8 @@ def plan_tbptt_chunks(
     ratio = _require_int_ge(indexer_compress_ratio, 1, "indexer_compress_ratio")
     if isinstance(device_vram_gb, bool) or not isinstance(device_vram_gb, (int, float)):
         raise ValueError(f"device_vram_gb must be numeric, got {type(device_vram_gb).__name__}")
-    if device_vram_gb <= 0:
-        raise ValueError(f"device_vram_gb must be > 0, got {device_vram_gb}")
+    if not math.isfinite(float(device_vram_gb)) or float(device_vram_gb) <= 0.0:
+        raise ValueError(f"device_vram_gb must be finite and > 0, got {device_vram_gb}")
     if prefix >= total:
         raise ValueError(f"prefix_no_grad_len={prefix} must be strictly less than seq_len={total}")
     if device_vram_gb <= 24.5 and cl > max_cl:

@@ -945,9 +945,10 @@ def convert_qwen4(
                 "ExLlamaV3 silently disables -mae (moe_affinity_eps) in precomputed Hessian mode "
                 "when state=None (convert_model.py:1705); use hessian_mode='online' instead"
             )
-        if out_scales is not None and out_scales.strip().lower() == "yaqa" and hout_dir is None:
+        if out_scales is not None and out_scales.strip().lower() == "yaqa":
             raise ValueError(
-                "--out_scales yaqa is not supported in precomputed mode without hout_dir"
+                "--out_scales yaqa is not supported in hessian_mode='precomputed' "
+                "(precomputed probe_dir uses synthetic hin stubs); use hessian_mode='online' with --hout-dir"
             )
         if not hessian_store:
             raise ValueError("hessian_mode='precomputed' requires hessian_store")

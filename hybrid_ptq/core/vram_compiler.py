@@ -508,7 +508,7 @@ def _couple_moe_expert_gate_up(
 ) -> list[tuple[tuple[TensorSpec, ...], list[TensorOption]]]:
     """Surgically lock ``gate_proj == up_proj`` bitrate on routed ``moe_expert`` pairs (exllamav3#502).
 
-    Dense MLP layers (e.g. Qwen3.8-27B) are untouched so v1.0.x 27B recipes stay bit-identical.
+    Dense MLP layers (e.g. Qwen3.8-27B) are left uncoupled so dense trunk allocation is unchanged.
     """
     moe_gates: dict[str, TensorSpec] = {}
     moe_ups: dict[str, TensorSpec] = {}
@@ -2268,7 +2268,7 @@ def main(argv: list[str] | None = None) -> int:
             )
     else:
         # Unlock higher trunk bitrates when --resident-budget-gb exceeds the max footprint
-        # achievable under allowed_bits_mid (leaves <=8.44 GB 27B allocations bit-identical).
+        # achievable under allowed_bits_mid (leaves <=8.44 GB 27B default trunk bit-set unchanged).
         max_default_gb = (trunk_params * max_mid / 8.0 + head_bytes + overhead + nonquant) / 1e9
         if budget_gb > max_default_gb + 1e-6:
             trunk_allowed = prior.get("allowed_bits_trunk_upgrade") or prior.get(

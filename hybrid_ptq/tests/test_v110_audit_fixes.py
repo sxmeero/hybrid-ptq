@@ -630,6 +630,44 @@ class TestPortabilityCompilerRecipeAndCalibFixes(unittest.TestCase):
         long_cnt = sum(1 for d in packed if len(d["input_ids"]) >= 2051)
         self.assertGreaterEqual(long_cnt, 6)
 
+    def test_residual_polish_precomputed_yaqa_legacy_vocab_warn_and_vram_nan(self) -> None:
+        # 1. Precomputed Qwen4 rejects --out_scales yaqa even when hout_dir is passed.
+        with mock.patch.object(qwen4_pipeline, "_require_exllamav3_floor", return_value="1.8.0"):
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "exllamav3": types.SimpleNamespace(__version__="1.8.0"),
+                    "exllamav3.conversion": types.SimpleNamespace(
+                        convert_model=types.SimpleNamespace()
+                    ),
+                    "exllamav3.conversion.convert_model": types.SimpleNamespace(),
+                },
+            ):
+                with self.assertRaisesRegex(ValueError, "hessian_mode='precomputed'"):
+                    qwen4_pipeline.convert_qwen4(
+                        hf_dir="hf",
+                        out_dir="out",
+                        work_dir="work",
+                        recipe="rec.yaml",
+                        hessian_store="hstore",
+                        hessian_mode="precomputed",
+                        out_scales="yaqa",
+                        hout_dir="some_hout_dir",
+                    )
+
+        # 2. Legacy payload missing valid_vocab logs an explicit warning.
+        logged: list[str] = []
+        with mock.patch.object(
+            onq_trainer, "log", side_effect=lambda msg, *_a, **_kw: logged.append(msg)
+        ):
+            onq_trainer._check_teacher_vocab_alignment({}, 248077, "calib_eval", raw_padded=False)
+        self.assertTrue(any("omits 'valid_vocab'" in m for m in logged), logged)
+
+        # 3. plan_tbptt_chunks rejects NaN/Inf device_vram_gb.
+        for bad_vram in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                tbptt_cache.plan_tbptt_chunks(4096, chunk_len=2048, device_vram_gb=bad_vram)
+
 
 if __name__ == "__main__":
     unittest.main()
