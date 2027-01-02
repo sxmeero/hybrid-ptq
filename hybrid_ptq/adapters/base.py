@@ -151,6 +151,8 @@ class FamilyAdapter:
             ".norm" in n
             or "norm." in n
             or n.endswith(".norm.weight")
+            or n.endswith("_norm")
+            or "_norm." in n
             or "layernorm" in n
             or ".norm_" in n
         )

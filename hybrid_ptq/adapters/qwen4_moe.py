@@ -136,13 +136,9 @@ class Qwen4MoeAdapter(FamilyAdapter):
         return "norm" in n and not self.is_vision_key(key)
 
     def is_sidecar_key(self, key: str) -> bool:
-        k = self.normalize_key(key)
-        return (
-            ".ngram_embedding" in k
-            or k.endswith(".ngram_heads_offsets")
-            or k.endswith(".ngram_heads_vocab_sizes")
-            or k.endswith(".layer_multipliers")
-        )
+        from ..core.export_stock import is_ple_sidecar_key
+
+        return is_ple_sidecar_key(self.normalize_key(key))
 
     def role_of(self, key: str) -> str:
         k = self.normalize_key(key)

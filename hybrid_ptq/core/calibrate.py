@@ -388,6 +388,14 @@ def run_role_swap_probe(args) -> dict:
     lm_head = kld_utils.find_lm_head(model)
 
     probe_debug_dir = tempfile.mkdtemp(prefix="hybrid_ptq_probe_")
+    dev_idx = 0
+    dev_str = str(getattr(args, "device", "cuda:0") or "cuda:0").strip()
+    if ":" in dev_str:
+        tail = dev_str.rsplit(":", 1)[1]
+        if tail.isdigit():
+            dev_idx = int(tail)
+    elif dev_str.isdigit():
+        dev_idx = int(dev_str)
 
     def quant_args_fn(linear, K):
         # Minimal quant_args matching exllamav3 v1.7.6 make_quant_args for uncalibrated RTN:
@@ -397,7 +405,7 @@ def run_role_swap_probe(args) -> dict:
         return {
             "seed": idx,
             "K": k_val,
-            "devices": [0],
+            "devices": [dev_idx],
             "device_ratios": None,
             "apply_out_scales": None,
             "debug_dir": probe_debug_dir,

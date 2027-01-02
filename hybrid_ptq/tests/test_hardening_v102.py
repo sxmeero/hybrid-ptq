@@ -135,18 +135,32 @@ class TestFP32StateHardening(unittest.TestCase):
             layer_idx = 3
 
         class FakeLayerState:
-            def __init__(self):
-                self.recurrent_state = torch.zeros(2, dtype=torch.float32)
-                self.conv_state = torch.zeros(2, dtype=torch.float16)
-                self.ssm_state = torch.zeros(2, dtype=torch.float32)
+            def __init__(self, rec_dtype=torch.float32, ssm_dtype=torch.float32):
+                self.recurrent_state = torch.zeros(2, dtype=rec_dtype)
+                # Stock ExLlamaV3 allocates conv_state in BF16/FP16 even with recurrent_dtype=float.
+                self.conv_state = torch.zeros(2, dtype=torch.bfloat16)
+                self.ssm_state = torch.zeros(2, dtype=ssm_dtype)
 
-        cache = types.SimpleNamespace(recurrent_layers={FakeInst(): FakeLayerState()})
-        dtypes = fp32_state.inspect_exllamav3_cache(cache)
-        self.assertEqual(dtypes["FakeInst[3]"], "torch.float32")
-        self.assertEqual(dtypes["FakeInst[3].conv_state"], "torch.float16")
-        self.assertEqual(dtypes["FakeInst[3].ssm_state"], "torch.float32")
+        cache_ok = types.SimpleNamespace(recurrent_layers={FakeInst(): FakeLayerState()})
+        dtypes_diag = fp32_state.inspect_exllamav3_cache(cache_ok, include_conv=True)
+        self.assertEqual(dtypes_diag["FakeInst[3]"], "torch.float32")
+        self.assertEqual(dtypes_diag["FakeInst[3].conv_state"], "torch.bfloat16")
+        self.assertEqual(dtypes_diag["FakeInst[3].ssm_state"], "torch.float32")
+        # Stock BF16 conv_state must NOT falsely trip assert_exllamav3_cache_fp32.
+        checked = fp32_state.assert_exllamav3_cache_fp32(cache_ok, "stock_conv_bf16")
+        self.assertEqual(set(checked.keys()), {"FakeInst[3]", "FakeInst[3].ssm_state"})
+
+        # Non-FP32 recurrent_state or ssm_state MUST still raise AssertionError.
+        cache_bad_rec = types.SimpleNamespace(
+            recurrent_layers={FakeInst(): FakeLayerState(rec_dtype=torch.float16)}
+        )
         with self.assertRaises(AssertionError):
-            fp32_state.assert_exllamav3_cache_fp32(cache, "conv_fp16")
+            fp32_state.assert_exllamav3_cache_fp32(cache_bad_rec, "rec_fp16")
+        cache_bad_ssm = types.SimpleNamespace(
+            recurrent_layers={FakeInst(): FakeLayerState(ssm_dtype=torch.bfloat16)}
+        )
+        with self.assertRaises(AssertionError):
+            fp32_state.assert_exllamav3_cache_fp32(cache_bad_ssm, "ssm_bf16")
 
     def test_patch_hf_gdn_fp32_hooks_by_module_name(self):
         class LinearAttnBlock(nn.Module):

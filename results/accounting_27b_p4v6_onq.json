@@ -29,7 +29,7 @@
  "bpw_all_host_embed_zero_excl_mtp": 2.5098,
  "verify": {
   "model_dir": "<work>/models/exl3_27b_2.5_p4v6_onq",
-  "exllamav3_version": "unknown",
+  "exllamav3_version": "1.7.6",
   "n_files": 2,
   "custom_keys": [],
   "recurrent_dtype": "torch.float32",
