@@ -734,6 +734,25 @@ def run_speed_kv(
 # ---------------------------------------------------------------------------------------------
 
 
+def _golden_valid_vocab(
+    golden_dir: str | Path, explicit_valid_vocab: int | None, raw_padded: bool
+) -> int | None:
+    """Align student KLD masking with a golden directory's own valid_vocab unless overridden."""
+    if raw_padded:
+        return None
+    if explicit_valid_vocab is not None:
+        return int(explicit_valid_vocab)
+    meta_path = Path(golden_dir) / "kld.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            vv = meta.get("valid_vocab")
+            return int(vv) if vv is not None else None
+        except Exception:
+            return None
+    return None
+
+
 def eval_public_kld(
     model_dir: str,
     golden_dir: str,
@@ -980,6 +999,7 @@ def run_tasks(args) -> dict:
         del gen, cache, model, config, tokenizer
         torch.cuda.empty_cache()
 
+    explicit_vv = getattr(args, "valid_vocab", None)
     if "kld256" in tasks:
         r = eval_public_kld(
             args.model_dir,
@@ -991,7 +1011,7 @@ def run_tasks(args) -> dict:
             max_docs=args.max_docs,
             kv_bits=args.kld_kv_bits,
             device=args.device,
-            valid_vocab=valid_vocab,
+            valid_vocab=_golden_valid_vocab(args.golden_256, explicit_vv, raw_padded),
         )
         result["kld_256"] = r
     if "kld574" in tasks:
@@ -1005,7 +1025,7 @@ def run_tasks(args) -> dict:
             max_docs=args.max_docs,
             kv_bits=args.kld_kv_bits,
             device=args.device,
-            valid_vocab=valid_vocab,
+            valid_vocab=_golden_valid_vocab(args.golden_574, explicit_vv, raw_padded),
         )
         result["kld_574"] = r
     if "kldheld" in tasks:
@@ -1021,7 +1041,7 @@ def run_tasks(args) -> dict:
             max_docs=0,
             kv_bits=args.kld_kv_bits,
             device=args.device,
-            valid_vocab=valid_vocab,
+            valid_vocab=_golden_valid_vocab(args.golden_heldout, explicit_vv, raw_padded),
         )
         result["kld_heldout"] = r
     if need_speed:

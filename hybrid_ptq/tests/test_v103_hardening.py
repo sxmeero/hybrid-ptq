@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
@@ -633,6 +634,66 @@ class TestB13B14B15B16B20B21B22B23B24(unittest.TestCase):
             os.chmod(f, 0o444)
             atomic_io.safe_rmtree(sub)
             self.assertFalse(sub.exists())
+
+    def test_b6_kld_utils_rejects_unmasked_golden_with_smaller_valid_vocab(self):
+        class FakeHead:
+            def forward(self, h, _p):
+                return torch.zeros((h.shape[0], 10), dtype=torch.float32)
+
+        head_dt = np.dtype([("id", "<i4"), ("lp", "<f4")])
+        head_arr = np.zeros((1, 2), dtype=head_dt)
+        head_arr[0, 0] = (9, -0.2)  # teacher id in padded tail >= valid_vocab=8
+        head_arr[0, 1] = (1, -2.0)
+        rows_arr = np.array([[0.5, 0.0, 0.05]], dtype=np.float32)
+        ref = types.SimpleNamespace(
+            docs=[{"tokens": 3, "score_from": 1, "row0": 0}],
+            head=head_arr,
+            rows=rows_arr,
+            doc_tokens=lambda _i: np.array([1, 2, 3], dtype=np.int32),
+        )
+        h = torch.zeros((3, 4), dtype=torch.float32)
+        with self.assertRaises(ValueError) as ctx:
+            kld_utils._score_hidden_rows(
+                FakeHead(),
+                h,
+                np.array([1]),
+                ref,
+                0,
+                np.array([0]),
+                device="cpu",
+                valid_vocab=8,
+            )
+        self.assertIn("valid_vocab=8", str(ctx.exception))
+
+        kls, _t1, _nq, _np = kld_utils._score_hidden_rows(
+            FakeHead(),
+            h,
+            np.array([1]),
+            ref,
+            0,
+            np.array([0]),
+            device="cpu",
+            valid_vocab=None,
+        )
+        self.assertTrue(torch.isfinite(kls[0]).all().item())
+
+    def test_b6_eval_suite_golden_valid_vocab_auto_align(self):
+        with tempfile.TemporaryDirectory() as td:
+            p_legacy = Path(td) / "legacy"
+            p_legacy.mkdir()
+            atomic_io.atomic_write_text(
+                p_legacy / "kld.json", json.dumps({"n_vocab": 248320, "rows": 10})
+            )
+            p_masked = Path(td) / "masked"
+            p_masked.mkdir()
+            atomic_io.atomic_write_text(
+                p_masked / "kld.json",
+                json.dumps({"n_vocab": 248320, "valid_vocab": 248077, "rows": 10}),
+            )
+            self.assertIsNone(eval_suite._golden_valid_vocab(p_legacy, None, False))
+            self.assertEqual(eval_suite._golden_valid_vocab(p_masked, None, False), 248077)
+            self.assertEqual(eval_suite._golden_valid_vocab(p_legacy, 248064, False), 248064)
+            self.assertIsNone(eval_suite._golden_valid_vocab(p_masked, 248064, True))
 
 
 if __name__ == "__main__":

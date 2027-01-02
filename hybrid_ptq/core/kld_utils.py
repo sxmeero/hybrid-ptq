@@ -160,6 +160,17 @@ def _score_hidden_rows(
         lp = torch.from_numpy(np.asarray(head["lp"], dtype=np.float32)).to(device)
         p_tail = torch.from_numpy(np.asarray(ref.rows[rows, 2], dtype=np.float32)).to(device)
         nxt = torch.from_numpy(doc_tokens[sf + 1 + j_slice].astype("int64")).to(device)
+        if valid_vocab is not None:
+            v_lim = int(valid_vocab)
+            max_id = int(ids.max().item()) if ids.numel() else -1
+            max_nxt = int(nxt.max().item()) if nxt.numel() else -1
+            if max_id >= v_lim or max_nxt >= v_lim:
+                raise ValueError(
+                    f"reference golden contains token id >= valid_vocab={v_lim} "
+                    f"(max_teacher_id={max_id}, max_target_id={max_nxt}); "
+                    "do not mix an unmasked reference golden with masked student logits "
+                    "(pass --raw-padded-vocab or regenerate golden with matching valid_vocab)"
+                )
         ref_nll = torch.from_numpy(np.asarray(ref.rows[rows, 0], dtype=np.float32))
 
         mx = logits.max(dim=-1, keepdim=True).values
