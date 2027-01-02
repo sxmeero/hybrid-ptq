@@ -24,7 +24,6 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _PUBLIC_SOURCE_SPECS: dict[str, tuple[str, str | None, str, str]] = {
     "wikitext": ("Salesforce/wikitext", "wikitext-2-raw-v1", "train", "text"),
     "gsm8k": ("openai/gsm8k", "main", "train", "question_answer"),
-    "stilldeadcode": ("StillDeadcode/calibration-corpus", None, "train", "text"),
 }
 
 
@@ -554,7 +553,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--sources",
         default="",
-        help="comma-separated public sources (e.g. wikitext,gsm8k,stilldeadcode)",
+        help="comma-separated public sources (e.g. wikitext,gsm8k or hf:<repo>[:<cfg>[:<split>]])",
     )
     ap.add_argument("--tokenizer", default=None, help="HF tokenizer name or local directory")
     ap.add_argument(
