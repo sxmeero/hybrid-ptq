@@ -111,7 +111,11 @@ class TestRealHFTbpttAndHoutDiag(unittest.TestCase):
             self.assertEqual(sorted(snap0.recurrent_states), [0, 1, 2])
             self.assertIn((1, 1), snap0.extra_conv_states)
             self.assertIn((1, 2), snap0.extra_conv_states)
-            self.assertIn(3, snap0.indexer_position_ids)
+            # Transformers 5.24 populates indexer_position_ids; 5.26+ populates compressed_states (indexer_key_cache).
+            self.assertTrue(
+                (3 in snap0.indexer_position_ids) or (3 in snap0.indexer_key_cache),
+                f"missing QSA indexer state: pos={snap0.indexer_position_ids.keys()} keys={snap0.indexer_key_cache.keys()}",
+            )
 
         if hasattr(model, "activation_checkpointing_enable"):
             model.activation_checkpointing_enable(
@@ -165,6 +169,97 @@ class TestRealHFTbpttAndHoutDiag(unittest.TestCase):
         self.assertLess(diff2, 1e-4)
         out2.last_hidden_state.sum().backward()
         sc2.assert_snapshot_unchanged()
+
+    def test_real_official_qwen4moe_tbptt_and_hout_capture(self) -> None:
+        try:
+            from safetensors.torch import save_file
+            from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
+            from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
+        except ImportError:
+            self.skipTest("transformers>=5.26 with Qwen4Moe not installed")
+
+        torch.manual_seed(1)
+        cfg = Qwen4MoeTextConfig(
+            vocab_size=256,
+            ple_vocab_size=256,
+            eos_token_id=1,
+            hidden_size=32,
+            intermediate_size=64,
+            moe_intermediate_size=32,
+            shared_expert_intermediate_size=32,
+            num_hidden_layers=4,
+            layer_types=[
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "indexed_attention",
+            ],
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            num_experts=4,
+            num_experts_per_tok=2,
+            ple_layer_ids=[2],
+            ple_embed_dim=16,
+            ple_kv_proj_dim=16,
+            ple_ngram_enabled=True,
+            ngram_vocab_size=64,
+            indexer_compress_ratio=4,
+            indexer_n_heads=2,
+            indexer_head_dim=16,
+            indexer_kv_heads=1,
+            indexer_budget=4,
+        )
+        model = Qwen4MoeForCausalLM(cfg).eval()
+        ids = torch.randint(2, 200, (1, 10))
+        with torch.no_grad():
+            ref_h = model.model(input_ids=ids, use_cache=False).last_hidden_state
+            o0 = model.model(input_ids=ids[:, :4], use_cache=True)
+            cache0 = getattr(o0, "cache", None) or o0.past_key_values
+            snap0 = tbptt_cache.snapshot_from_hf_cache(
+                cache0,
+                past_len=4,
+                trailing_input_ids=ids[:, :4],
+                ple_context_len=2,
+                indexer_compress_ratio=4,
+            )
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.train()
+        sc1 = tbptt_cache.SnapshotHybridCache(
+            snap0.clone_detached(), chunk_len=4, enforce_qsa_alignment=True
+        )
+        emb1 = model.model.embed_tokens(ids[:, 4:8]).detach().requires_grad_(True)
+        with tbptt_cache.allow_snapshot_cache_with_checkpointing(model):
+            out1 = model.model(
+                inputs_embeds=emb1, ple_input_ids=ids[:, 4:8], cache=sc1, use_cache=False
+            )
+        self.assertLess((out1.last_hidden_state - ref_h[:, 4:8]).abs().max().item(), 1e-4)
+        out1.last_hidden_state.sum().backward()
+        sc1.assert_snapshot_unchanged()
+
+        model.eval()
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cal = tdp / "cal.safetensors"
+            save_file({"input_ids": torch.randint(2, 120, (2, 8), dtype=torch.int64)}, str(cal))
+            model.save_pretrained(str(tdp / "q4m_hf"), safe_serialization=True)
+            man = hout_diag.capture_hout_diag_from_hf(
+                tdp / "q4m_hf",
+                cal,
+                tdp / "q4m_hout",
+                micro_batch_rows=2,
+                seq_len=8,
+                n_samples=2,
+                device="cpu",
+            )
+            keys = set(man["keys"])
+            self.assertIn("lm_head", keys)
+            self.assertEqual(len([k for k in keys if ".mlp.experts." in k]), 4 * 4 * 3)
+            self.assertFalse(man["validation"]["has_hin"])
 
     def test_real_qwen4exp_and_qwen35_vlm_streaming_hout_capture(self) -> None:
         try:

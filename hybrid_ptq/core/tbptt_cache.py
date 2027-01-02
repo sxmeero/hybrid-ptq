@@ -262,8 +262,9 @@ def _extract_from_layers(
     dict[tuple[int, int], torch.Tensor],
     dict[tuple[int, int], torch.Tensor],
     dict[int, torch.Tensor],
+    dict[int, torch.Tensor],
 ]:
-    """Extract KV, recurrent, conv (all state_idx slots), and QSA indexer states from HF 5.x ``cache.layers``."""
+    """Extract KV, recurrent, conv (all state_idx slots), and QSA indexer/compression states from HF 5.x ``cache.layers``."""
     keys_map: dict[int, torch.Tensor] = {}
     vals_map: dict[int, torch.Tensor] = {}
     rec_map: dict[int, torch.Tensor] = {}
@@ -272,6 +273,7 @@ def _extract_from_layers(
     extra_rec_map: dict[tuple[int, int], torch.Tensor] = {}
     extra_conv_map: dict[tuple[int, int], torch.Tensor] = {}
     idx_pos_map: dict[int, torch.Tensor] = {}
+    comp_tail_map: dict[int, torch.Tensor] = {}
     if not isinstance(layers, Sequence) or isinstance(layers, (str, bytes)):
         return (
             keys_map,
@@ -282,6 +284,7 @@ def _extract_from_layers(
             extra_rec_map,
             extra_conv_map,
             idx_pos_map,
+            comp_tail_map,
         )
 
     for pos, layer in enumerate(layers):
@@ -326,8 +329,18 @@ def _extract_from_layers(
         idx_k = _attr_or_item(layer, "indexer_keys")
         if idx_k is None:
             idx_k = _attr_or_item(layer, "indexer_key_cache")
+        if idx_k is None:
+            comp_states = _attr_or_item(layer, "compressed_states")
+            if isinstance(comp_states, Mapping) and comp_states.get("indexer") is not None:
+                idx_k = comp_states["indexer"]
         if idx_k is not None:
             idx_map[layer_idx] = _require_tensor(idx_k, f"layers[{layer_idx}].indexer_keys")
+
+        comp_tails = _attr_or_item(layer, "compression_tails")
+        if isinstance(comp_tails, Mapping) and comp_tails.get("indexer") is not None:
+            comp_tail_map[layer_idx] = _require_tensor(
+                comp_tails["indexer"], f"layers[{layer_idx}].compression_tails['indexer']"
+            )
 
         idx_pos = _attr_or_item(layer, "indexer_position_ids")
         if idx_pos is not None:
@@ -344,6 +357,7 @@ def _extract_from_layers(
         extra_rec_map,
         extra_conv_map,
         idx_pos_map,
+        comp_tail_map,
     )
 
 
@@ -368,6 +382,7 @@ class BoundarySnapshot:
     extra_conv_states: dict[tuple[int, int], torch.Tensor] = field(default_factory=dict)
     extra_recurrent_states: dict[tuple[int, int], torch.Tensor] = field(default_factory=dict)
     indexer_position_ids: dict[int, torch.Tensor] = field(default_factory=dict)
+    compression_tails: dict[int, torch.Tensor] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         past_len = _require_int_ge(self.past_len, 0, "past_len")
@@ -399,6 +414,7 @@ class BoundarySnapshot:
             self.extra_recurrent_states, "extra_recurrent_states", force_fp32_finite=True
         )
         idx_pos = _normalize_layer_dict(self.indexer_position_ids, "indexer_position_ids")
+        comp_tails = _normalize_layer_dict(self.compression_tails, "compression_tails")
         object.__setattr__(self, "past_len", past_len)
         object.__setattr__(self, "indexer_compress_ratio", ratio)
         object.__setattr__(self, "recurrent_states", rec)
@@ -411,6 +427,7 @@ class BoundarySnapshot:
         object.__setattr__(self, "extra_conv_states", extra_conv)
         object.__setattr__(self, "extra_recurrent_states", extra_rec)
         object.__setattr__(self, "indexer_position_ids", idx_pos)
+        object.__setattr__(self, "compression_tails", comp_tails)
 
     def fingerprint(self) -> dict[str, str]:
         """Return SHA-256 hex digests for every boundary tensor and scalar offset."""
@@ -440,6 +457,8 @@ class BoundarySnapshot:
             fp[f"indexer_key_cache.{idx}"] = _tensor_digest(self.indexer_key_cache[idx])
         for idx in sorted(self.indexer_position_ids):
             fp[f"indexer_position_ids.{idx}"] = _tensor_digest(self.indexer_position_ids[idx])
+        for idx in sorted(self.compression_tails):
+            fp[f"compression_tails.{idx}"] = _tensor_digest(self.compression_tails[idx])
         if self.ple_ngram_prefix_ids is not None:
             fp["ple_ngram_prefix_ids"] = _tensor_digest(self.ple_ngram_prefix_ids)
         return fp
@@ -459,6 +478,7 @@ class BoundarySnapshot:
             extra_conv_states=self.extra_conv_states,
             extra_recurrent_states=self.extra_recurrent_states,
             indexer_position_ids=self.indexer_position_ids,
+            compression_tails=self.compression_tails,
         )
 
 
@@ -493,6 +513,7 @@ def snapshot_from_hf_cache(
         layer_extra_rec,
         layer_extra_conv,
         layer_idx_pos,
+        layer_comp_tails,
     ) = _extract_from_layers(_attr_or_item(hf_cache, "layers"))
 
     # Attention KV: prefer non-empty layers (avoids deprecated 5.x properties), fall back to key_cache/value_cache.
@@ -595,6 +616,7 @@ def snapshot_from_hf_cache(
         extra_conv_states=layer_extra_conv,
         extra_recurrent_states=layer_extra_rec,
         indexer_position_ids=layer_idx_pos,
+        compression_tails=layer_comp_tails,
     )
 
 
@@ -643,6 +665,16 @@ class _SnapshotLayerView:
     def indexer_keys(self) -> torch.Tensor | None:
         t = self._parent.snapshot.indexer_key_cache.get(self.layer_idx)
         return None if t is None else t.detach().clone()
+
+    @property
+    def compressed_states(self) -> dict[str, torch.Tensor]:
+        t = self._parent.snapshot.indexer_key_cache.get(self.layer_idx)
+        return {} if t is None else {"indexer": t.detach().clone()}
+
+    @property
+    def compression_tails(self) -> dict[str, torch.Tensor]:
+        t = self._parent.snapshot.compression_tails.get(self.layer_idx)
+        return {} if t is None else {"indexer": t.detach().clone()}
 
     @property
     def indexer_position_ids(self) -> torch.Tensor | None:
@@ -794,6 +826,7 @@ class SnapshotHybridCache:
         self._recorded_value_cache: dict[int, torch.Tensor] = {}
         self._recorded_indexer_key_cache: dict[int, torch.Tensor] = {}
         self._recorded_indexer_position_ids: dict[int, torch.Tensor] = {}
+        self._recorded_compression_tails: dict[int, torch.Tensor] = {}
         self._recorded_ple_ngram_prefix_ids: torch.Tensor | None = None
         self._recorded_past_len: int | None = None
         all_layer_ids = (
@@ -804,6 +837,7 @@ class SnapshotHybridCache:
             | set(snapshot.key_cache)
             | set(snapshot.indexer_key_cache)
             | set(snapshot.indexer_position_ids)
+            | set(snapshot.compression_tails)
         )
         n_layers = (max(all_layer_ids) + 1) if all_layer_ids else 0
         self.layers = _SnapshotLayersSeq(self, n_layers)
@@ -832,6 +866,17 @@ class SnapshotHybridCache:
         if layer_idx is not None:
             _require_int_ge(layer_idx, 0, "layer_idx")
         return False
+
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        """Transformers 5.26+ LinearAttention compatibility hook (0 intermediate states kept)."""
+        if layer_idx is not None:
+            _require_int_ge(layer_idx, 0, "layer_idx")
+        return 0
+
+    def increase_count(self, layer_idx: int, count: int = 1, **kwargs: Any) -> None:
+        """Transformers 5.26+ LinearAttention compatibility no-op (immutable snapshot)."""
+        _ = (count, kwargs)
+        _require_int_ge(layer_idx, 0, "layer_idx")
 
     def has_previous_state(
         self, layer_idx: int | None = None, state_idx: int | None = None
@@ -1075,6 +1120,51 @@ class SnapshotHybridCache:
         """Transformers 5.x ``DynamicIndexedLayer`` alias for ``update_indexer_keys``."""
         return self.update_indexer_keys(indexer_key_states, layer_idx)
 
+    def get_compression_tail(self, layer_idx: int, name: str = "indexer") -> torch.Tensor | None:
+        """Transformers 5.26+ ``DynamicCompressedLayer`` read-only tail accessor."""
+        _ = name
+        idx = _require_int_ge(layer_idx, 0, "layer_idx")
+        tail = self.snapshot.compression_tails.get(idx)
+        return None if tail is None else tail.detach().clone()
+
+    def update_compressed_states(
+        self,
+        states: torch.Tensor,
+        layer_idx: int,
+        attention_mask: torch.Tensor,
+        query_length: int,
+        group_size: int = 1,
+        name: str = "indexer",
+        tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Non-mutating Transformers 5.26+ ``DynamicCompressedLayer`` compressed-state update."""
+        _ = (name, groups)
+        torch = _torch()
+        idx = _require_int_ge(layer_idx, 0, "layer_idx")
+        s_in = _require_tensor(states, "states")
+        if tail is not None and not torch.is_grad_enabled():
+            self._recorded_compression_tails[idx] = _require_tensor(tail, "tail").detach().clone()
+
+        prev = self.snapshot.indexer_key_cache.get(idx)
+        if prev is None:
+            out = s_in.contiguous()
+        else:
+            gs = _require_int_ge(group_size, 1, "group_size")
+            ql = _require_int_ge(query_length, 1, "query_length")
+            capacity = (int(attention_mask.shape[1]) + gs - 2) // gs
+            base = prev.detach().to(device=s_in.device, dtype=s_in.dtype)
+            if capacity > int(base.shape[1]):
+                base = torch.nn.functional.pad(base, (0, 0, 0, capacity - int(base.shape[1])))
+            past_groups = attention_mask[:, -(ql + 1) : -ql].to(device=s_in.device) // gs
+            batch_indices = torch.arange(s_in.shape[0], device=s_in.device)[:, None]
+            group_indices = past_groups + torch.arange(s_in.shape[1], device=s_in.device)
+            out = base.clone()
+            out[batch_indices, group_indices] = s_in
+        if not torch.is_grad_enabled():
+            self._last_indexer_out[idx] = out.detach().clone()
+        return out
+
     def get_ple_ngram_prefix_ids(self, batch_size: int | None = None) -> torch.Tensor | None:
         """Return cloned CPU ``int64`` trailing PLE prefix IDs (broadcasting batch=1 if needed)."""
         torch = _torch()
@@ -1200,6 +1290,9 @@ class SnapshotHybridCache:
         idx_pos = dict(self.snapshot.indexer_position_ids)
         idx_pos.update(self._recorded_indexer_position_ids)
 
+        comp_tails = dict(self.snapshot.compression_tails)
+        comp_tails.update(self._recorded_compression_tails)
+
         if trailing_input_ids is not None:
             ctx_len = self._infer_ple_context_len(trailing_input_ids, ple_context_len)
             prefix_ids = _slice_trailing_ids(trailing_input_ids, ctx_len, "trailing_input_ids")
@@ -1221,6 +1314,7 @@ class SnapshotHybridCache:
             extra_conv_states=extra_conv,
             extra_recurrent_states=extra_rec,
             indexer_position_ids=idx_pos,
+            compression_tails=comp_tails,
         )
 
     def verify_snapshot_unchanged(self) -> bool:
