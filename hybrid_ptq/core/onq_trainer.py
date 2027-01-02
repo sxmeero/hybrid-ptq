@@ -1991,20 +1991,31 @@ def _check_teacher_vocab_alignment(
     *,
     raw_padded: bool = False,
 ) -> None:
-    if "valid_vocab" in payload:
-        p_vv = payload.get("valid_vocab")
-        if p_vv != valid_vocab:
-            if raw_padded:
-                hint = (
-                    "regenerate targets with --raw-padded-vocab, or omit --raw-padded-vocab "
-                    f"to match payload valid_vocab={p_vv!r}"
-                )
-            else:
-                hint = "regenerate targets with matching masking or pass --raw-padded-vocab / --valid-vocab"
-            raise ValueError(
-                f"{label} payload valid_vocab={p_vv!r} does not match student valid_vocab={valid_vocab!r}; "
-                f"{hint}"
+    if "valid_vocab" not in payload:
+        if valid_vocab is not None and not raw_padded:
+            log(
+                f"WARNING: {label} legacy payload omits 'valid_vocab' metadata "
+                f"(student valid_vocab={valid_vocab}); regenerate targets with current CLI "
+                "to enforce strict padded-vocab alignment",
+                "onq-vocab",
             )
+        return
+    p_vv = payload.get("valid_vocab")
+    if p_vv != valid_vocab:
+        if raw_padded:
+            hint = (
+                "regenerate targets with --raw-padded-vocab, or omit --raw-padded-vocab "
+                f"to match payload valid_vocab={p_vv!r}"
+            )
+        else:
+            hint = (
+                "regenerate targets with matching masking or pass "
+                "--raw-padded-vocab / --valid-vocab"
+            )
+        raise ValueError(
+            f"{label} payload valid_vocab={p_vv!r} does not match student valid_vocab={valid_vocab!r}; "
+            f"{hint}"
+        )
 
 
 def run_recovery(args) -> dict:
