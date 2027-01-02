@@ -1189,21 +1189,15 @@ class SparseMaskedExpertAdamW:
             }
 
     @torch.no_grad()
-    def step(
-        self,
-        expert_hits: torch.Tensor,
-        *,
-        grad_clip: float = 0.5,
-        lr_scale: float = 1.0,
-    ) -> dict[str, Any]:
-        """Run one sparse-masked anchored AdamW update over eligible active experts."""
+    def _select_active_indices(
+        self, expert_hits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if tuple(expert_hits.shape) != (self.num_experts,):
             raise ValueError(
                 f"expert_hits shape {tuple(expert_hits.shape)} != {(self.num_experts,)}"
             )
         hits_i64 = expert_hits.detach().to(torch.int64)
         eligible = hits_i64 >= self.min_hits
-
         if self.hot_indices is not None and self.hot_expert_mask is not None:
             hot_dev = self.hot_indices.to(device=eligible.device)
             active_tracked_mask = eligible.index_select(0, hot_dev)
@@ -1212,6 +1206,43 @@ class SparseMaskedExpertAdamW:
         else:
             active_tracked_idx = torch.nonzero(eligible, as_tuple=False).reshape(-1)
             active_expert_ids = active_tracked_idx
+        return active_expert_ids, active_tracked_idx
+
+    @torch.no_grad()
+    def has_finite_active_grads(self, expert_hits: torch.Tensor) -> bool:
+        """Pre-check whether all eligible active expert gradients (including anchor L2) are finite."""
+        active_expert_ids, active_tracked_idx = self._select_active_indices(expert_hits)
+        if int(active_expert_ids.numel()) == 0:
+            return True
+        sq_norm = 0.0
+        for entry in self._entries:
+            param = entry["param"]
+            if param.grad is None:
+                continue
+            dev = param.device
+            exp_idx = active_expert_ids.to(device=dev)
+            trk_idx = active_tracked_idx.to(device=dev)
+            g_act = param.grad.detach().index_select(0, exp_idx).float()
+            lam = float(entry["anchor_l2"])
+            if lam != 0.0:
+                p_act = param.detach().index_select(0, exp_idx).float()
+                a_act = entry["anchor"].index_select(0, trk_idx)
+                g_act = g_act + lam * (p_act - a_act)
+            if not torch.isfinite(g_act).all().item():
+                return False
+            sq_norm += float(g_act.pow(2).sum().item())
+        return math.isfinite(sq_norm)
+
+    @torch.no_grad()
+    def step(
+        self,
+        expert_hits: torch.Tensor,
+        *,
+        grad_clip: float = 0.5,
+        lr_scale: float = 1.0,
+    ) -> dict[str, Any]:
+        """Run one sparse-masked anchored AdamW update over eligible active experts."""
+        active_expert_ids, active_tracked_idx = self._select_active_indices(expert_hits)
 
         n_active = int(active_expert_ids.numel())
         n_cold = self.num_experts - n_active

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
+import inspect
 import json
 import math
 import re
@@ -846,6 +847,357 @@ def capture_hout_diag_from_layers(
     return manifest
 
 
+def _load_cal_token_rows(cal_data: str | Path, *, seq_len: int) -> list:
+    """Load non-empty 1-D integer calibration token rows (CPU) sliced to ``seq_len``."""
+    import torch
+
+    sl = _require_pos_int("seq_len", seq_len)
+    path = Path(cal_data)
+    if not path.is_file():
+        raise FileNotFoundError(f"cal_data file not found: {path}")
+
+    suffix = path.suffix.lower()
+    ids = None
+    lengths = None
+    if suffix == ".safetensors":
+        from safetensors import safe_open
+
+        with safe_open(str(path), framework="pt", device="cpu") as sf:
+            keys = list(sf.keys())
+            if "input_ids" in keys:
+                ids = sf.get_tensor("input_ids")
+            else:
+                for k in keys:
+                    if k == "lengths":
+                        continue
+                    cand = sf.get_tensor(k)
+                    if cand.ndim == 2:
+                        ids = cand
+                        break
+            if "lengths" in keys:
+                lengths = sf.get_tensor("lengths")
+        if ids is None:
+            raise ValueError(f"{path}: no 'input_ids' or 2-D tensor found in safetensors file")
+    elif suffix == ".pt":
+        payload = torch.load(str(path), map_location="cpu", weights_only=True)
+        if isinstance(payload, dict):
+            ids = payload.get("input_ids")
+            if ids is None:
+                raise ValueError(f"{path}: dict payload missing required 'input_ids' tensor")
+            lengths = payload.get("seg_lens") if "seg_lens" in payload else payload.get("lengths")
+        elif isinstance(payload, torch.Tensor):
+            ids = payload
+        else:
+            raise TypeError(f"{path}: unsupported .pt payload type {type(payload).__name__}")
+    else:
+        raise ValueError(
+            f"unsupported cal_data format {path.suffix!r}; expected .safetensors or .pt"
+        )
+
+    if not isinstance(ids, torch.Tensor) or ids.ndim != 2:
+        shape = tuple(ids.shape) if isinstance(ids, torch.Tensor) else type(ids).__name__
+        raise ValueError(f"{path}: expected 2-D input_ids tensor, got {shape}")
+    int_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+    if ids.dtype not in int_dtypes:
+        raise ValueError(f"{path}: expected integer input_ids dtype, got {ids.dtype}")
+    if ids.shape[0] == 0 or ids.shape[1] == 0:
+        raise ValueError(f"{path}: input_ids tensor is empty with shape {tuple(ids.shape)}")
+
+    ids_cpu = ids.to(dtype=torch.long, device="cpu")
+    n_rows, max_cols = int(ids_cpu.shape[0]), int(ids_cpu.shape[1])
+
+    lens_cpu = None
+    if lengths is not None:
+        if not isinstance(lengths, torch.Tensor) or lengths.ndim != 1:
+            raise ValueError(f"{path}: lengths must be a 1-D tensor")
+        if lengths.dtype not in int_dtypes:
+            raise ValueError(f"{path}: expected integer lengths dtype, got {lengths.dtype}")
+        if int(lengths.shape[0]) != n_rows:
+            raise ValueError(
+                f"{path}: lengths count ({int(lengths.shape[0])}) != input_ids rows ({n_rows})"
+            )
+        lens_cpu = lengths.to(dtype=torch.long, device="cpu")
+
+    rows: list[torch.Tensor] = []
+    for i in range(n_rows):
+        raw_len = int(lens_cpu[i].item()) if lens_cpu is not None else max_cols
+        if raw_len <= 0:
+            raise ValueError(f"{path}: row {i} has non-positive length {raw_len}")
+        row_len = min(raw_len, max_cols, sl)
+        rows.append(ids_cpu[i, :row_len].contiguous())
+    return rows
+
+
+class _TiedLMHead:
+    """Thin callable wrapper for tied ``embed_tokens.weight`` when ``lm_head`` is absent."""
+
+    def __init__(self, embed_mod) -> None:
+        self.embed_mod = embed_mod
+
+    @property
+    def weight(self):
+        return self.embed_mod.weight
+
+    def to(self, *args, **kwargs):
+        self.embed_mod.to(*args, **kwargs)
+        return self
+
+    def __call__(self, x):
+        import torch.nn.functional as F
+
+        return F.linear(x, self.embed_mod.weight)
+
+
+def _find_first_attr(candidates: tuple, names: tuple[str, ...]):
+    for obj in candidates:
+        if obj is None:
+            continue
+        for name in names:
+            val = getattr(obj, name, None)
+            if val is not None:
+                return val
+    return None
+
+
+def _resolve_hf_model_parts(model):
+    """Locate ``(embed_tokens, layers, final_norm, lm_head, layer_prefixes)`` on an HF model."""
+    m_inner = getattr(model, "model", None)
+    m_vlm_lm = getattr(m_inner, "language_model", None) if m_inner is not None else None
+    m_top_lm = getattr(model, "language_model", None)
+    m_top_lm_bb = getattr(m_top_lm, "backbone", None) if m_top_lm is not None else None
+    m_backbone = getattr(model, "backbone", None)
+
+    layers = None
+    prefix_tmpl = None
+    base = None
+    outer = None
+
+    if m_vlm_lm is not None and getattr(m_vlm_lm, "layers", None) is not None:
+        layers = m_vlm_lm.layers
+        prefix_tmpl = "model.language_model.layers.{i}"
+        base, outer = m_vlm_lm, m_inner
+    elif m_inner is not None and getattr(m_inner, "layers", None) is not None:
+        layers = m_inner.layers
+        prefix_tmpl = (
+            "model.language_model.layers.{i}" if m_vlm_lm is not None else "model.layers.{i}"
+        )
+        base, outer = m_inner, m_inner
+    elif m_top_lm_bb is not None and getattr(m_top_lm_bb, "layers", None) is not None:
+        layers = m_top_lm_bb.layers
+        prefix_tmpl = "language_model.backbone.layers.{i}"
+        base, outer = m_top_lm_bb, m_top_lm
+    elif m_backbone is not None and getattr(m_backbone, "layers", None) is not None:
+        layers = m_backbone.layers
+        prefix_tmpl = "backbone.layers.{i}"
+        base, outer = m_backbone, m_backbone
+
+    if (
+        layers is None
+        or prefix_tmpl is None
+        or not hasattr(layers, "__len__")
+        or not hasattr(layers, "__getitem__")
+        or len(layers) == 0
+    ):
+        raise ValueError(
+            "could not locate non-empty decoder layers on HF model "
+            "(checked model.model.language_model.layers, model.model.layers, "
+            "model.language_model.backbone.layers, model.backbone.layers)"
+        )
+
+    search_order = (base, outer, model)
+    embed_tokens = _find_first_attr(search_order, ("embed_tokens", "embeddings"))
+    if embed_tokens is None:
+        raise ValueError("could not locate embed_tokens / embeddings on HF model")
+
+    final_norm = _find_first_attr(search_order, ("norm", "norm_f"))
+
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None and outer is not None:
+        lm_head = getattr(outer, "lm_head", None)
+    if lm_head is None:
+        if getattr(embed_tokens, "weight", None) is None:
+            raise ValueError("could not locate lm_head or tied embed_tokens.weight on HF model")
+        lm_head = _TiedLMHead(embed_tokens)
+
+    layer_prefixes = [prefix_tmpl.format(i=i) for i in range(len(layers))]
+    return embed_tokens, layers, final_norm, lm_head, layer_prefixes
+
+
+def capture_hout_diag_from_hf(
+    hf_dir: str | Path,
+    cal_data: str | Path,
+    out_dir: str | Path,
+    *,
+    micro_batch_rows: int = 8,
+    seq_len: int = 2048,
+    n_samples: int = 4,
+    lm_head_chunk_rows: int = 64,
+    device: str = "cuda:0",
+    trust_remote_code: bool = False,
+    valid_vocab: int | None = None,
+    model_loader: Callable | None = None,
+    max_rows: int | None = None,
+    seed: int = 1234,
+) -> dict:
+    """Capture ``hout_diag`` directly from an HF causal LM/VLM checkpoint and calibration file."""
+    import torch
+
+    mb = _require_pos_int("micro_batch_rows", micro_batch_rows)
+    sl = _require_pos_int("seq_len", seq_len)
+    ns = _require_pos_int("n_samples", n_samples)
+    cr = _require_pos_int("lm_head_chunk_rows", lm_head_chunk_rows)
+    if max_rows is not None:
+        max_rows = _require_pos_int("max_rows", max_rows)
+    if valid_vocab is not None:
+        valid_vocab = _require_pos_int("valid_vocab", valid_vocab)
+
+    token_rows = _load_cal_token_rows(cal_data, seq_len=sl)
+    if max_rows is not None:
+        token_rows = token_rows[:max_rows]
+    if not token_rows:
+        raise ValueError(f"{cal_data}: no calibration token rows remain after max_rows={max_rows}")
+
+    dev_str = str(device)
+    is_cpu = dev_str == "cpu"
+
+    if model_loader is not None:
+        model = model_loader(hf_dir, trust_remote_code=bool(trust_remote_code))
+    else:
+        from transformers import AutoModelForCausalLM
+
+        dtype = torch.bfloat16 if dev_str.startswith("cuda") else torch.float32
+        load_kwargs = {
+            "dtype": dtype,
+            "device_map": "cpu",
+            "low_cpu_mem_usage": True,
+            "trust_remote_code": bool(trust_remote_code),
+        }
+        try:
+            model = AutoModelForCausalLM.from_pretrained(str(hf_dir), **load_kwargs)  # nosec B615
+        except ValueError:
+            from transformers import AutoModelForImageTextToText
+
+            model = AutoModelForImageTextToText.from_pretrained(  # nosec B615
+                str(hf_dir), **load_kwargs
+            )
+
+    from . import fp32_state
+
+    fp32_state.patch_hf_gdn_fp32(model)
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    embed, layers, final_norm, lm_head, layer_prefixes = _resolve_hf_model_parts(model)
+    layer_list = list(layers)
+    rotary_emb = _find_first_attr(
+        (
+            getattr(getattr(model, "model", None), "language_model", None),
+            getattr(model, "model", None),
+            getattr(getattr(model, "language_model", None), "backbone", None),
+            getattr(model, "language_model", None),
+            getattr(model, "backbone", None),
+            model,
+        ),
+        ("rotary_emb",),
+    )
+
+    with torch.no_grad():
+        inputs = [embed(row.unsqueeze(0)).detach().cpu() for row in token_rows]
+
+    head_state = {"on_device": False}
+
+    def _ensure_head_on_device() -> None:
+        if is_cpu or head_state["on_device"]:
+            return
+        if final_norm is not None:
+            final_norm.to(dev_str)
+        lm_head.to(dev_str)
+        head_state["on_device"] = True
+
+    def _offload_head() -> None:
+        if is_cpu or not head_state["on_device"]:
+            return
+        if final_norm is not None:
+            final_norm.to("cpu")
+        lm_head.to("cpu")
+        head_state["on_device"] = False
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _load_layer(_l_idx: int, layer, dev: str) -> None:
+        if str(dev) == "cpu":
+            return
+        _offload_head()
+        layer.to(dev)
+
+    def _unload_layer(_l_idx: int, layer) -> None:
+        if is_cpu:
+            return
+        layer.to("cpu")
+
+    sig_cache: dict[int, set[str]] = {}
+
+    def _layer_forward(l_idx: int, layer, x_dev):
+        params = sig_cache.get(l_idx)
+        if params is None:
+            params = set(inspect.signature(layer.forward).parameters.keys())
+            sig_cache[l_idx] = params
+        kwargs: dict = {}
+        pos_ids = None
+        if "position_ids" in params or ("position_embeddings" in params and rotary_emb is not None):
+            pos_ids = torch.arange(x_dev.shape[1], device=x_dev.device, dtype=torch.long).unsqueeze(
+                0
+            )
+        if "position_ids" in params:
+            kwargs["position_ids"] = pos_ids
+        if "position_embeddings" in params and rotary_emb is not None:
+            with torch.no_grad():
+                pos_emb = rotary_emb(x_dev.detach().cpu(), pos_ids.cpu())
+            if isinstance(pos_emb, (tuple, list)):
+                pos_emb = tuple(t.to(device=x_dev.device, dtype=x_dev.dtype) for t in pos_emb)
+            kwargs["position_embeddings"] = pos_emb
+        if "use_cache" in params:
+            kwargs["use_cache"] = False
+        out = layer(x_dev, **kwargs)
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+        elif hasattr(out, "last_hidden_state"):
+            out = out.last_hidden_state
+        if not isinstance(out, torch.Tensor):
+            raise TypeError(f"layer {l_idx} returned unexpected output type {type(out).__name__}")
+        return out
+
+    def _lm_head_fn(h_chunk):
+        _ensure_head_on_device()
+        h = final_norm(h_chunk) if final_norm is not None else h_chunk
+        return lm_head(h)
+
+    gen_device = dev_str if dev_str.startswith("cuda") else "cpu"
+    generator = torch.Generator(device=gen_device).manual_seed(int(seed))
+
+    try:
+        return capture_hout_diag_from_layers(
+            layer_list,
+            inputs,
+            _lm_head_fn,
+            out_dir,
+            layer_prefixes=layer_prefixes,
+            micro_batch_rows=mb,
+            n_samples=ns,
+            lm_head_chunk_rows=cr,
+            valid_vocab=valid_vocab,
+            device=dev_str,
+            unload_fn=_unload_layer,
+            load_fn=_load_layer,
+            layer_forward_fn=_layer_forward,
+            generator=generator,
+        )
+    finally:
+        _offload_head()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="24 GB-safe hout_diag capture & schema validator")
     ap.add_argument(
@@ -853,14 +1205,57 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="print JSON memory estimates for 27B/Qwen4/Bolt-74B without GPU or weights",
     )
+    ap.add_argument(
+        "--capture",
+        action="store_true",
+        help="capture hout_diag from an HF model and calibration data file",
+    )
+    ap.add_argument("--hf-dir", default=None, help="path or repo ID of the HF model")
+    ap.add_argument("--cal-data", default=None, help="path to calibration .safetensors or .pt")
+    ap.add_argument("--out-dir", default=None, help="output directory for hout_diag files")
     ap.add_argument("--micro-batch-rows", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=2048)
+    ap.add_argument("--n-samples", type=int, default=4)
+    ap.add_argument("--lm-head-chunk-rows", type=int, default=64)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--trust-remote-code", action="store_true", default=False)
+    ap.add_argument("--valid-vocab", type=int, default=None)
+    ap.add_argument("--max-rows", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--validate", default=None, help="validate an existing hout_dir schema")
     args = ap.parse_args(argv)
 
     if args.validate:
         report = validate_hout_dir(args.validate)
         print(json.dumps(report, indent=1))
+        return 0
+    if args.capture:
+        missing = [
+            flag
+            for flag, val in (
+                ("--hf-dir", args.hf_dir),
+                ("--cal-data", args.cal_data),
+                ("--out-dir", args.out_dir),
+            )
+            if not val
+        ]
+        if missing:
+            ap.error(f"--capture requires {', '.join(missing)}")
+        manifest = capture_hout_diag_from_hf(
+            args.hf_dir,
+            args.cal_data,
+            args.out_dir,
+            micro_batch_rows=args.micro_batch_rows,
+            seq_len=args.seq_len,
+            n_samples=args.n_samples,
+            lm_head_chunk_rows=args.lm_head_chunk_rows,
+            device=args.device,
+            trust_remote_code=args.trust_remote_code,
+            valid_vocab=args.valid_vocab,
+            max_rows=args.max_rows,
+            seed=args.seed,
+        )
+        print(json.dumps(manifest, indent=1))
         return 0
     if args.dry_run:
         estimates = {}
@@ -875,7 +1270,7 @@ def main(argv: list[str] | None = None) -> int:
             all_fit = all_fit and est["fits_24gb"]
         print(json.dumps(estimates, indent=1))
         return 0 if all_fit else 2
-    ap.error("pass --dry-run or --validate <hout_dir>")
+    ap.error("pass --dry-run, --validate <hout_dir>, or --capture ...")
     return 2
 
 

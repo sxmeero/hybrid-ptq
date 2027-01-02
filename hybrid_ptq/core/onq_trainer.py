@@ -43,7 +43,7 @@ except ImportError:  # pragma: no cover - minimal CPU wheel install without torc
 
 from . import accept_gate, export_stock, fp32_state
 from .atomic_io import atomic_torch_save, atomic_write_text, safe_rmtree
-from .kld_utils import mask_padded_vocab, resolve_valid_vocab
+from .kld_utils import mask_padded_vocab
 
 _ModuleBase = nn.Module if nn is not None else object
 _AutogradFnBase = torch.autograd.Function if torch is not None else object
@@ -214,6 +214,34 @@ def exl3_svh_linear(x: torch.Tensor, layer, svh: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------------------------
 # Chunked lm_head + Dynamic KL (reverse-KL sign fix)
 # ---------------------------------------------------------------------------------------------
+
+
+def resolve_device_vram_gb(device: str, override: str | float | None = None) -> float:
+    """Resolve GPU VRAM budget in GB from an explicit override or CUDA device query."""
+    if override is None or (isinstance(override, str) and override.strip().lower() in ("", "auto")):
+        if (
+            str(device).strip().lower().startswith("cuda")
+            and torch is not None
+            and torch.cuda.is_available()
+        ):
+            try:
+                total_bytes = torch.cuda.get_device_properties(device).total_memory
+                vram_gb = float(total_bytes) / 1e9
+            except (RuntimeError, ValueError, AssertionError, TypeError):
+                return 24.0
+            return vram_gb if (math.isfinite(vram_gb) and vram_gb > 0.0) else 24.0
+        return 24.0
+    if isinstance(override, bool):
+        raise ValueError(f"device_vram_gb must be a positive number or 'auto', got {override!r}")
+    try:
+        parsed = float(override)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"device_vram_gb must be a positive number or 'auto', got {override!r}"
+        ) from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(f"device_vram_gb must be finite and > 0, got {override!r}")
+    return parsed
 
 
 def choose_seq_cap(
@@ -966,23 +994,43 @@ def teacher_topk_from_hidden(
 
 
 def slice_segments(payload: dict):
+    doc_ids = payload.get("doc_ids")
+    seg_lens = payload["seg_lens"]
+    if doc_ids is not None and len(doc_ids) != len(seg_lens):
+        raise ValueError(
+            f"payload doc_ids length ({len(doc_ids)}) != seg_lens length ({len(seg_lens)})"
+        )
     out = []
     off = 0
-    for T, dom, src in zip(
-        payload["seg_lens"], payload["seg_domains"], payload["seg_sources"], strict=False
+    for i, (T, dom, src) in enumerate(
+        zip(seg_lens, payload["seg_domains"], payload["seg_sources"], strict=False)
     ):
-        out.append(
-            {
-                "input_ids": payload["input_ids"][off : off + T].long(),
-                "idx": payload["idx"][off : off + T].long(),
-                "logp": payload["logp"][off : off + T].float(),
-                "tail": payload["tail"][off : off + T].float(),
-                "gen_mask": payload["gen_mask"][off : off + T].bool(),
-                "domain": dom,
-                "source": src,
-            }
-        )
+        seg = {
+            "input_ids": payload["input_ids"][off : off + T].long(),
+            "idx": payload["idx"][off : off + T].long(),
+            "logp": payload["logp"][off : off + T].float(),
+            "tail": payload["tail"][off : off + T].float(),
+            "gen_mask": payload["gen_mask"][off : off + T].bool(),
+            "domain": dom,
+            "source": src,
+        }
+        if doc_ids is not None:
+            seg["doc_id"] = doc_ids[i]
+        out.append(seg)
         off += T
+    return out
+
+
+def _tag_missing_doc_ids(segs: list[dict], prefix: str) -> list[dict]:
+    """Prefix synthetic doc_ids when payloads omit explicit doc_ids; preserve explicit ones."""
+    out = []
+    for i, seg in enumerate(segs):
+        if "doc_id" in seg and seg["doc_id"] is not None:
+            out.append(seg)
+        else:
+            copy_seg = dict(seg)
+            copy_seg["doc_id"] = f"{prefix}:{seg.get('domain', 'doc')}:{seg.get('source', 's')}:{i}"
+            out.append(copy_seg)
     return out
 
 
@@ -1079,6 +1127,98 @@ def evaluate_domains(
         per_domain[domain] = {**kld_summary(kl_cat), "top1": top1_ok / max(top1_n, 1)}
     pooled_kl = torch.cat(pooled) if pooled else torch.zeros(0)
     return {"domains": per_domain, "pooled": kld_summary(pooled_kl)}
+
+
+@_no_grad
+def evaluate_docs_from_hidden(
+    student_hidden_fn,
+    project_fn,
+    segments: list[dict],
+    *,
+    chunk_size: int = 256,
+    valid_vocab: int | None = None,
+    long_token_threshold: int = 2051,
+) -> tuple[list[dict], float]:
+    """Score per-document KL sums and pooled p99.9 in ``accept_gate.lockbox_gate_v2`` schema."""
+    docs: list[dict] = []
+    pooled_kls: list[torch.Tensor] = []
+    for i, seg in enumerate(segments):
+        hidden = student_hidden_fn(seg["input_ids"])
+        t = hidden.shape[0]
+        doc_kl_sum = 0.0
+        doc_tok_cnt = 0
+        for s, logits in iter_chunk_logits(hidden, project_fn, chunk_size):
+            e = min(s + chunk_size, t)
+            tm = seg["gen_mask"][s:e].bool()
+            masked_logits = mask_padded_vocab(logits, valid_vocab)
+            _rl, row_kl, mask = dynamic_kl_from_logits(
+                masked_logits,
+                seg["idx"][s:e],
+                seg["logp"][s:e],
+                None if seg.get("tail") is None else seg["tail"][s:e],
+                gen_mask=tm,
+                student_topk=0,
+                valid_vocab=valid_vocab,
+            )
+            sel_kl = row_kl[mask].detach().cpu()
+            doc_kl_sum += float(sel_kl.double().sum().item())
+            doc_tok_cnt += int(sel_kl.numel())
+            pooled_kls.append(sel_kl)
+        if doc_tok_cnt == 0:
+            raise ValueError(f"evaluate_docs_from_hidden scored 0 tokens for segment index {i}")
+        doc_id = str(
+            seg.get("doc_id") or f"{seg.get('domain', 'doc')}:{seg.get('source', 's')}:{i}"
+        )
+        docs.append(
+            {
+                "doc_id": doc_id,
+                "domain": str(seg["domain"]),
+                "tokens": int(doc_tok_cnt),
+                "kl_sum": float(doc_kl_sum),
+                "is_long": bool(len(seg["input_ids"]) > int(long_token_threshold)),
+            }
+        )
+    pooled_cat = torch.cat(pooled_kls) if pooled_kls else torch.zeros(0)
+    pooled_p999 = float(kld_summary(pooled_cat)["p99_9"])
+    return docs, pooled_p999
+
+
+@_no_grad
+def eval_docs_27b(
+    student,
+    exl3_modules,
+    segs,
+    device="cuda:0",
+    chunk_size=256,
+    valid_vocab: int | None = None,
+    long_token_threshold: int = 2051,
+) -> tuple[list[dict], float]:
+    lm_head = exl3_modules["lm_head"]
+    was_training = student.training
+    student.eval()
+
+    def hidden_fn(ids):
+        return hidden_from_ids(student, ids, device=device)
+
+    def project_fn(h_chunk):
+        h_scaled = h_chunk * lm_head.suh_mult.to(h_chunk.dtype)
+        return EXL3SVHFunction.apply(h_scaled, lm_head.unit_layer, lm_head.svh)
+
+    lm_head.unit_layer.cache_weight(True)
+    try:
+        return evaluate_docs_from_hidden(
+            hidden_fn,
+            project_fn,
+            segs,
+            chunk_size=chunk_size,
+            valid_vocab=valid_vocab,
+            long_token_threshold=long_token_threshold,
+        )
+    finally:
+        lm_head.unit_layer.cache_weight(False)
+        student.train(was_training)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 @_no_grad
@@ -1249,6 +1389,75 @@ def apply_dense_anchor_l2(
             )
 
 
+def _draw_step_segments(
+    sampler: BalancedSampler,
+    grad_accum: int,
+    step_cap: int,
+    step_chunk: int,
+    step_prefix: int,
+    *,
+    align_prefix_ratio: int = 1,
+    max_retries: int = 16,
+) -> tuple[list[tuple[dict, int, int]], int]:
+    """Draw ``grad_accum`` segments with > 0 grad-eligible masked tokens and sum the exact count."""
+    selected: list[tuple[dict, int, int]] = []
+    total_masked = 0
+    for _ in range(int(grad_accum)):
+        chosen: tuple[dict, int, int] | None = None
+        for _attempt in range(max(1, int(max_retries))):
+            seg = sampler.next()
+            ids, idx, logp, tail, gm = (
+                seg["input_ids"],
+                seg["idx"],
+                seg["logp"],
+                seg["tail"],
+                seg["gen_mask"],
+            )
+            if ids.numel() > step_cap:
+                ids = ids[:step_cap]
+                idx = idx[:step_cap]
+                logp = logp[:step_cap]
+                tail = tail[:step_cap]
+                gm = gm[:step_cap].clone()
+                gm[-1] = False
+            seq_t = int(ids.numel())
+            if int(step_prefix) >= seq_t:
+                eff_prefix = max(0, seq_t - 1)
+                if align_prefix_ratio > 1:
+                    eff_prefix = (eff_prefix // align_prefix_ratio) * align_prefix_ratio
+            else:
+                eff_prefix = int(step_prefix)
+            gm_grad = gm if (eff_prefix == 0 and seq_t <= int(step_chunk)) else gm[eff_prefix:seq_t]
+            n_grad = int(gm_grad.bool().sum().item())
+            if n_grad > 0:
+                seg_copy = dict(seg)
+                seg_copy["input_ids"] = ids
+                seg_copy["idx"] = idx
+                seg_copy["logp"] = logp
+                seg_copy["tail"] = tail
+                seg_copy["gen_mask"] = gm
+                chosen = (seg_copy, eff_prefix, n_grad)
+                break
+            if eff_prefix > 0 and int(gm.bool().sum().item()) > 0:
+                # Keep as candidate only after retries exhaust; keep trying for a non-empty suffix first.
+                if chosen is None:
+                    seg_copy = dict(seg)
+                    seg_copy["input_ids"] = ids
+                    seg_copy["idx"] = idx
+                    seg_copy["logp"] = logp
+                    seg_copy["tail"] = tail
+                    seg_copy["gen_mask"] = gm
+                    chosen = (seg_copy, 0, int(gm.bool().sum().item()))
+        if chosen is None:
+            raise ValueError(
+                f"unable to draw a segment with > 0 masked tokens for step_cap={step_cap}, "
+                f"step_prefix={step_prefix}"
+            )
+        selected.append(chosen)
+        total_masked += chosen[2]
+    return selected, total_masked
+
+
 def _train_segment_27b(
     student,
     lm_head,
@@ -1262,6 +1471,8 @@ def _train_segment_27b(
     loss_scale: float,
     device: str,
     valid_vocab: int | None,
+    device_vram_gb: float = 24.0,
+    total_masked_tokens: int | None = None,
 ) -> dict:
     """Run one segment (single-chunk or warm-state chunked TBPTT) and accumulate grads."""
     from . import tbptt_cache
@@ -1298,6 +1509,7 @@ def _train_segment_27b(
             metrics=metrics,
             suh_mult=lm_head.suh_mult,
             valid_vocab=valid_vocab,
+            total_masked_tokens=total_masked_tokens,
         )
         loss.backward()
         del hidden, loss
@@ -1309,6 +1521,7 @@ def _train_segment_27b(
         seq_t,
         chunk_len=int(chunk_len),
         prefix_no_grad_len=eff_prefix,
+        device_vram_gb=float(device_vram_gb),
         indexer_compress_ratio=1,
     )
     total_grad_masked = sum(
@@ -1316,6 +1529,11 @@ def _train_segment_27b(
     )
     if total_grad_masked <= 0:
         raise ValueError("TBPTT backward chunks have 0 masked tokens")
+    eff_norm_denom = (
+        int(total_masked_tokens)
+        if (total_masked_tokens is not None and int(total_masked_tokens) > 0)
+        else total_grad_masked
+    )
 
     emb = student.model.embed_tokens
     past_kv = None
@@ -1417,7 +1635,7 @@ def _train_segment_27b(
             metrics=m_ch,
             suh_mult=lm_head.suh_mult,
             valid_vocab=valid_vocab,
-            total_masked_tokens=total_grad_masked,
+            total_masked_tokens=eff_norm_denom,
         )
         loss.backward()
         total_loss_num += float(m_ch["loss_mean"]) * int(m_ch["count"])
@@ -1538,27 +1756,39 @@ def train_student_27b(
             step_cap = int(cfg.seq_cap)
             step_chunk = int(cfg.chunk_len)
             step_prefix = 0
-        step_loss = step_kl = 0.0
+        step_loss_num = step_kl_num = 0.0
         step_cnt = 0
-        for _ in range(int(cfg.grad_accum)):
-            seg = sampler.next()
+        step_segs, step_total_masked = _draw_step_segments(
+            sampler,
+            int(cfg.grad_accum),
+            step_cap,
+            step_chunk,
+            step_prefix,
+            align_prefix_ratio=1,
+        )
+        for seg, eff_prefix, _seg_masked in step_segs:
             metrics = _train_segment_27b(
                 student,
                 lm_head,
                 seg,
                 cap=step_cap,
                 chunk_len=step_chunk,
-                prefix_no_grad_len=step_prefix,
+                prefix_no_grad_len=eff_prefix,
                 lm_head_chunk=cfg.lm_head_chunk,
                 student_topk=cfg.student_topk,
-                loss_scale=1.0 / cfg.grad_accum,
+                loss_scale=1.0,
                 device=device,
                 valid_vocab=valid_vocab,
+                device_vram_gb=float(cfg.device_vram_gb),
+                total_masked_tokens=step_total_masked,
             )
-            step_loss += metrics["loss_mean"]
-            step_kl += metrics["kl_mean"]
-            step_cnt += metrics["count"]
-        mean_step_loss = step_loss / cfg.grad_accum
+            cnt_i = int(metrics["count"])
+            step_loss_num += float(metrics["loss_mean"]) * cnt_i
+            step_kl_num += float(metrics["kl_mean"]) * cnt_i
+            step_cnt += cnt_i
+        denom = max(step_cnt, 1)
+        mean_step_loss = step_loss_num / denom
+        mean_step_kl = step_kl_num / denom
         if dense_anchors:
             apply_dense_anchor_l2(svh_params, dense_anchors, float(cfg.dense_anchor_l2))
         if (
@@ -1579,7 +1809,7 @@ def train_student_27b(
         rec = {
             "step": step + 1,
             "loss": mean_step_loss,
-            "kl": step_kl / cfg.grad_accum,
+            "kl": mean_step_kl,
             "count": step_cnt,
             "grad_norm": gn_val,
             "skipped_nonfinite": not stepped,
@@ -1691,16 +1921,32 @@ def run_recovery(args) -> dict:
     trust_remote_code = bool(getattr(args, "trust_remote_code", False))
     raw_padded = bool(getattr(args, "raw_padded_vocab", False))
     # Pre-check tokenizer before spending GPU hours (prevents post-training verify_stock_load failure).
-    pre_tok = None
     if (
         getattr(args, "export", False)
         and getattr(args, "exl3_dir", None)
         and Path(args.exl3_dir).is_dir()
     ):
-        pre_tok = eval_suite.load_hf_tokenizer(args.exl3_dir, trust_remote_code=trust_remote_code)
+        eval_suite.load_hf_tokenizer(args.exl3_dir, trust_remote_code=trust_remote_code)
+    calib_lockbox = getattr(args, "calib_lockbox", None)
+    lockbox_resamples = int(getattr(args, "lockbox_resamples", 10000))
+    if calib_lockbox is not None:
+        raw_resamples = getattr(args, "lockbox_resamples", 10000)
+        if isinstance(raw_resamples, bool) or int(raw_resamples) < 100:
+            raise ValueError(
+                f"lockbox_resamples must be an integer >= 100 when --calib-lockbox is set, "
+                f"got {raw_resamples!r}"
+            )
+        lockbox_resamples = int(raw_resamples)
+        if not os.path.exists(calib_lockbox):
+            raise FileNotFoundError(f"calib lockbox file not found: {calib_lockbox}")
     calibrate.set_deterministic(args.seed)
     train_payload = torch.load(args.calib_train, map_location="cpu", weights_only=True)
     eval_payload = torch.load(args.calib_eval, map_location="cpu", weights_only=True)
+    lockbox_payload = (
+        torch.load(calib_lockbox, map_location="cpu", weights_only=True)
+        if calib_lockbox is not None
+        else None
+    )
     req_valid_vocab = getattr(args, "valid_vocab", None)
     if raw_padded:
         valid_vocab = None
@@ -1712,8 +1958,14 @@ def run_recovery(args) -> dict:
         valid_vocab = None
     _check_teacher_vocab_alignment(train_payload, valid_vocab, "calib_train")
     _check_teacher_vocab_alignment(eval_payload, valid_vocab, "calib_eval")
+    if lockbox_payload is not None:
+        _check_teacher_vocab_alignment(lockbox_payload, valid_vocab, "calib_lockbox")
     train_segs = slice_segments(train_payload)
     eval_segs = slice_segments(eval_payload)
+    lockbox_segs = slice_segments(lockbox_payload) if lockbox_payload is not None else None
+    if lockbox_segs is not None:
+        eval_segs = _tag_missing_doc_ids(eval_segs, "sel")
+        lockbox_segs = _tag_missing_doc_ids(lockbox_segs, "lockbox")
     rollout_segs = []
     if args.rollout_targets:
         if not os.path.exists(args.rollout_targets):
@@ -1728,8 +1980,14 @@ def run_recovery(args) -> dict:
         f"train segs={len(train_segs)} ({sum(len(s['input_ids']) for s in train_segs)} tok, "
         f"{sum(int(s['gen_mask'].sum()) for s in train_segs)} masked), rollouts={len(rollout_segs)}, "
         f"eval segs={len(eval_segs)} ({sum(len(s['input_ids']) for s in eval_segs)} tok)"
+        + (
+            f", lockbox segs={len(lockbox_segs)} ({sum(len(s['input_ids']) for s in lockbox_segs)} tok)"
+            if lockbox_segs is not None
+            else ""
+        )
     )
 
+    device_vram_gb = resolve_device_vram_gb(device, getattr(args, "device_vram_gb", "auto"))
     cfg = RecoverConfig(
         lr_svh=args.lr_svh,
         lr_norm=args.lr_norm,
@@ -1740,6 +1998,7 @@ def run_recovery(args) -> dict:
         teacher_topk=args.teacher_topk,
         seq_cap=args.seq_len,
         chunk_len=int(getattr(args, "chunk_len", 4096)),
+        device_vram_gb=device_vram_gb,
         enable_tbptt=bool(getattr(args, "enable_tbptt", False)),
         warmup_frac=args.warmup_frac,
         grad_clip=args.grad_clip,
@@ -1747,9 +2006,12 @@ def run_recovery(args) -> dict:
     )
     cfg.validate()
     eval_segs = _truncate_eval_segments_27b(eval_segs, int(cfg.seq_cap))
+    if lockbox_segs is not None:
+        lockbox_segs = _truncate_eval_segments_27b(lockbox_segs, int(cfg.seq_cap))
     log(
         f"stabilized config: lr_svh={cfg.lr_svh} lr_norm={cfg.lr_norm} warmup={cfg.warmup_frac} "
-        f"grad_clip={cfg.grad_clip} seq_cap={cfg.seq_cap} steps={args.steps} "
+        f"grad_clip={cfg.grad_clip} seq_cap={cfg.seq_cap} chunk_len={cfg.chunk_len} "
+        f"vram_budget={cfg.device_vram_gb:.1f}GB steps={args.steps} "
         f"grad_accum={cfg.grad_accum} alphas={cfg.alpha_fallback} device={device} "
         f"valid_vocab={valid_vocab}"
     )
@@ -1769,14 +2031,18 @@ def run_recovery(args) -> dict:
         )
         or 48
     )
-    if valid_vocab is None and not raw_padded and pre_tok is not None:
-        lm_out = int(exl3_modules["lm_head"].unit_layer.out_features)
-        # Only infer valid_vocab automatically if teacher payloads didn't specify one and user asked.
-        _ = resolve_valid_vocab(tokenizer=pre_tok, vocab_size=lm_out)
+    if valid_vocab is None and not raw_padded:
+        log(
+            "legacy payload omits valid_vocab metadata; scoring full vocab "
+            "(pass --valid-vocab to mask padded tail)"
+        )
     orig_params = snapshot_params(exl3_modules, norm_modules)
 
     t0 = time.time()
     before = None
+    selection_before_docs = None
+    lockbox_before_docs = None
+    lockbox_before_p999 = None
     if args.eval:
         log("evaluating before recovery")
         before = eval_student_27b(
@@ -1798,6 +2064,30 @@ def run_recovery(args) -> dict:
                 f"max={st['max']:.4f} top1={st['top1']:.4f}"
             )
         atomic_write_text(Path(args.work_dir, "before_eval.json"), json.dumps(before, indent=1))
+        if lockbox_segs is not None:
+            selection_before_docs, _sel_b_p999 = eval_docs_27b(
+                student,
+                exl3_modules,
+                eval_segs,
+                device=device,
+                chunk_size=args.lm_head_chunk,
+                valid_vocab=valid_vocab,
+            )
+            lockbox_before_docs, lockbox_before_p999 = eval_docs_27b(
+                student,
+                exl3_modules,
+                lockbox_segs,
+                device=device,
+                chunk_size=args.lm_head_chunk,
+                valid_vocab=valid_vocab,
+            )
+            atomic_write_text(
+                Path(args.work_dir, "lockbox_before_eval.json"),
+                json.dumps(
+                    {"docs": lockbox_before_docs, "pooled_p99_9": lockbox_before_p999}, indent=1
+                ),
+            )
+            log(f"lockbox before: docs={len(lockbox_before_docs)} p99.9={lockbox_before_p999:.5f}")
 
     mid_steps = tuple(int(x) for x in str(args.mid_steps).split(",") if x.strip())
     eval_steps = tuple(int(x) for x in str(args.mid_eval_steps).split(",") if x.strip())
@@ -1875,52 +2165,146 @@ def run_recovery(args) -> dict:
                 p_mid = torch.load(ckpt_path, map_location="cpu", weights_only=True)
                 p_mid.pop("step", None)
                 candidate_sets.append((f"step{s}", p_mid))
-        sel = None
-        fallback_sel = None
-        for ckpt_name, ckpt_params in candidate_sets:
-            log(f"gate candidate: {ckpt_name}", "onq-gate")
-            cur = accept_gate.select_alpha_with_fallback(
-                eval_fn,
-                apply_fn,
-                orig_params,
-                ckpt_params,
-                before,
-                alphas=alphas,
-                gate_kwargs=gate_kwargs,
-                log_fn=lambda m, _c=ckpt_name: log(f"[{_c}] {m}", "onq-gate"),
+        if lockbox_segs is not None:
+            selection_candidates = []
+            for ckpt_name, ckpt_params in candidate_sets:
+                log(f"selection candidate: {ckpt_name}", "onq-gate")
+                cur = accept_gate.select_alpha_with_fallback(
+                    eval_fn,
+                    apply_fn,
+                    orig_params,
+                    ckpt_params,
+                    before,
+                    alphas=alphas,
+                    gate_kwargs=gate_kwargs,
+                    log_fn=lambda m, _c=ckpt_name: log(f"[{_c}] {m}", "onq-gate"),
+                )
+                cur["checkpoint"] = ckpt_name
+                candidate_evaluations.append(
+                    {"checkpoint": ckpt_name, "evaluations": cur["evaluations"]}
+                )
+                apply_fn(cur["selected_params"])
+                sel_docs_after, _sel_p999 = eval_docs_27b(
+                    student,
+                    exl3_modules,
+                    eval_segs,
+                    device=device,
+                    chunk_size=args.lm_head_chunk,
+                    valid_vocab=valid_vocab,
+                )
+                selection_candidates.append(
+                    {
+                        "label": f"{ckpt_name}@alpha={cur['selected_alpha']}",
+                        "checkpoint": ckpt_name,
+                        "alpha": cur["selected_alpha"],
+                        "params": cur["selected_params"],
+                        "after": cur["selected_after"],
+                        "selection_gate": cur["gate"],
+                        "evaluations": cur["evaluations"],
+                        "selection_docs_after": sel_docs_after,
+                    }
+                )
+            lockbox_min_rel_drop = max(float(getattr(args, "gate_min_rel_drop", 0.0)), 0.005)
+
+            def _eval_lockbox_once(cand: dict) -> tuple[list[dict], float]:
+                apply_fn(cand["params"])
+                return eval_docs_27b(
+                    student,
+                    exl3_modules,
+                    lockbox_segs,
+                    device=device,
+                    chunk_size=args.lm_head_chunk,
+                    valid_vocab=valid_vocab,
+                )
+
+            lb_sel = accept_gate.select_winner_then_lockbox(
+                selection_candidates,
+                selection_before_docs,
+                lockbox_before_docs,
+                _eval_lockbox_once,
+                before_lockbox_p999=lockbox_before_p999,
+                lockbox_kwargs={
+                    "n_boot": lockbox_resamples,
+                    "seed": int(args.seed),
+                    "min_rel_drop": lockbox_min_rel_drop,
+                    "max_p999_rel_change": float(args.p99_9_tol),
+                },
+                max_finalists=1,
             )
-            cur["checkpoint"] = ckpt_name
-            candidate_evaluations.append(
-                {"checkpoint": ckpt_name, "evaluations": cur["evaluations"]}
+            win_idx = int(lb_sel["selected_winner"]["index"])
+            winner = selection_candidates[win_idx]
+            lb_gate = lb_sel["lockbox_gate"]
+            gate_res = dict(winner["selection_gate"])
+            gate_res["passed"] = bool(lb_sel["passed"])
+            gate_res["gate_mode"] = "lockbox_v2"
+            gate_res["lockbox_gate"] = lb_gate
+            gate_res["lockbox_selection"] = lb_sel
+            gate_res["selected_checkpoint"] = winner["checkpoint"]
+            gate_res["selected_alpha"] = winner["alpha"]
+            selected_params = winner["params"]
+            after = winner["after"]
+            alpha_evaluations = winner["evaluations"]
+            if lb_sel["passed"]:
+                apply_fn(selected_params)
+            else:
+                apply_fn(orig_params)
+            log(
+                f"lockbox gate v2 passed={gate_res['passed']} checkpoint={winner['checkpoint']} "
+                f"alpha={winner['alpha']} pooled_rel_drop={lb_gate['bootstrap']['pooled']['rel_drop']:+.4f} "
+                f"upper_ci={lb_gate['bootstrap']['pooled']['upper_ci']:+.4f} "
+                f"p99.9_rel={lb_gate['p99_9_rel_change']:+.4f}"
             )
-            if fallback_sel is None:
-                fallback_sel = cur
-            if cur.get("passed"):
-                sel = cur
-                break
-        if sel is None:
-            sel = fallback_sel
-        gate_res = sel["gate"]
-        gate_res["selected_checkpoint"] = sel.get("checkpoint")
-        selected_params = sel["selected_params"]
-        after = sel["selected_after"]
-        log(
-            f"accept gate passed={gate_res.get('passed')} checkpoint={sel.get('checkpoint')} "
-            f"alpha={sel['selected_alpha']} "
-            f"mean_rel_drop={gate_res.get('mean_rel_drop')} "
-            f"p99.9={gate_res.get('p99_9_before')}->{gate_res.get('p99_9_after')} "
-            f"top1_delta={gate_res.get('top1_delta')} "
-            f"all_domains_dropped={gate_res.get('checks', {}).get('all_domains_dropped')}"
-        )
-        # persist selected alpha params
-        atomic_torch_save(
-            {**selected_params, "alpha": sel["selected_alpha"]},
-            os.path.join(args.work_dir, "trained_params_selected.pt"),
-        )
-        gate_res["selected_alpha"] = sel["selected_alpha"]
-        # Keep per-alpha evaluations at top level: gate_res is also referenced inside each
-        # evaluation entry, so nesting sel["evaluations"] under gate_res creates a cycle.
-        alpha_evaluations = sel["evaluations"]
+            atomic_torch_save(
+                {**selected_params, "alpha": winner["alpha"]},
+                os.path.join(args.work_dir, "trained_params_selected.pt"),
+            )
+        else:
+            sel = None
+            fallback_sel = None
+            for ckpt_name, ckpt_params in candidate_sets:
+                log(f"gate candidate: {ckpt_name}", "onq-gate")
+                cur = accept_gate.select_alpha_with_fallback(
+                    eval_fn,
+                    apply_fn,
+                    orig_params,
+                    ckpt_params,
+                    before,
+                    alphas=alphas,
+                    gate_kwargs=gate_kwargs,
+                    log_fn=lambda m, _c=ckpt_name: log(f"[{_c}] {m}", "onq-gate"),
+                )
+                cur["checkpoint"] = ckpt_name
+                candidate_evaluations.append(
+                    {"checkpoint": ckpt_name, "evaluations": cur["evaluations"]}
+                )
+                if fallback_sel is None:
+                    fallback_sel = cur
+                if cur.get("passed"):
+                    sel = cur
+                    break
+            if sel is None:
+                sel = fallback_sel
+            gate_res = sel["gate"]
+            gate_res["selected_checkpoint"] = sel.get("checkpoint")
+            selected_params = sel["selected_params"]
+            after = sel["selected_after"]
+            log(
+                f"accept gate passed={gate_res.get('passed')} checkpoint={sel.get('checkpoint')} "
+                f"alpha={sel['selected_alpha']} "
+                f"mean_rel_drop={gate_res.get('mean_rel_drop')} "
+                f"p99.9={gate_res.get('p99_9_before')}->{gate_res.get('p99_9_after')} "
+                f"top1_delta={gate_res.get('top1_delta')} "
+                f"all_domains_dropped={gate_res.get('checks', {}).get('all_domains_dropped')}"
+            )
+            # persist selected alpha params
+            atomic_torch_save(
+                {**selected_params, "alpha": sel["selected_alpha"]},
+                os.path.join(args.work_dir, "trained_params_selected.pt"),
+            )
+            gate_res["selected_alpha"] = sel["selected_alpha"]
+            # Keep per-alpha evaluations at top level: gate_res is also referenced inside each
+            # evaluation entry, so nesting sel["evaluations"] under gate_res creates a cycle.
+            alpha_evaluations = sel["evaluations"]
 
     exported = False
     if args.export and args.out_dir and gate_res.get("passed"):
@@ -2017,6 +2401,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--calib-train", required=True)
     ap.add_argument("--calib-eval", required=True)
+    ap.add_argument(
+        "--calib-lockbox",
+        default=None,
+        help="path to untouched lockbox .pt payload for accept_gate.lockbox_gate_v2",
+    )
+    ap.add_argument("--lockbox-resamples", type=int, default=10000)
     ap.add_argument("--rollout-targets", default=None)
     ap.add_argument("--steps", type=int, default=80)
     ap.add_argument("--grad-accum", type=int, default=int(rec_prior.get("grad_accum", 4)))
@@ -2026,6 +2416,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--grad-clip", type=float, default=float(rec_prior.get("grad_clip", 0.5)))
     ap.add_argument("--seq-len", type=int, default=int(rec_prior.get("seq_cap", 4096)))
     ap.add_argument("--chunk-len", type=int, default=int(rec_prior.get("chunk_len", 4096)))
+    ap.add_argument(
+        "--device-vram-gb",
+        type=str,
+        default="auto",
+        help="GPU VRAM budget in GB for TBPTT chunk planning ('auto' to query CUDA)",
+    )
     ap.add_argument("--enable-tbptt", action="store_true", default=False)
     ap.add_argument("--dense-anchor-l2", type=float, default=0.0)
     ap.add_argument("--teacher-topk", type=int, default=int(rec_prior.get("teacher_topk", 64)))
@@ -2081,6 +2477,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-eval", dest="eval", action="store_false", default=True)
     ap.add_argument("--no-export", dest="export", action="store_false", default=True)
     args = ap.parse_args(argv)
+    if args.calib_lockbox is not None and int(args.lockbox_resamples) < 100:
+        raise ValueError(
+            f"--lockbox-resamples must be >= 100 when --calib-lockbox is set, "
+            f"got {args.lockbox_resamples!r}"
+        )
     if args.out_dir is None:
         args.out_dir = os.path.join(args.work_dir, "onq_export")
     stats = run_recovery(args)
